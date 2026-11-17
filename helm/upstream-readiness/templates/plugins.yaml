@@ -1,0 +1,112 @@
+{{- $root := . -}}
+{{- $fullname := include "ur.fullname" . -}}
+{{- range $key, $p := include "ur.pluginTable" . | fromYaml }}
+{{- $v := index $root.Values.plugins $key }}
+{{- if $v.enabled }}
+{{- $name := printf "%s-%s" $fullname $p.name }}
+{{- if $p.workDirEnv }}
+{{- if not (has $v.workDir.type (list "emptyDir" "pvc")) }}
+{{- fail (printf "plugins.%s.workDir.type must be emptyDir or pvc" $key) }}
+{{- end }}
+{{- if eq $v.workDir.type "pvc" }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}-work
+  labels:
+    {{- include "ur.labels" (dict "root" $root "component" $p.name) | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with $v.workDir.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $v.workDir.size }}
+{{- end }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" $root "component" $p.name) | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ur.selectorLabels" (dict "root" $root "component" $p.name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ur.selectorLabels" (dict "root" $root "component" $p.name) | nindent 8 }}
+    spec:
+      {{- include "ur.podCommon" (dict "root" $root "uid" $p.uid) | nindent 6 }}
+      containers:
+        - name: plugin
+          image: {{ include "ur.image" (dict "root" $root "name" $p.image) }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          args:
+            - --grpc-addr=:{{ int $p.port }}
+          {{- if $p.workDirEnv }}
+          env:
+            {{- include "ur.postgresEnv" (dict "root" $root "key" $key) | nindent 12 }}
+            - name: {{ $p.workDirEnv }}
+              value: /var/lib/plugin/work
+          {{- end }}
+          ports:
+            - name: grpc
+              containerPort: {{ int $p.port }}
+          startupProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 20
+            failureThreshold: 3
+          {{- include "ur.containerSecurityContext" (dict "readOnly" (not $p.workDirEnv)) | nindent 10 }}
+          {{- with $v.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $p.workDirEnv }}
+          volumeMounts:
+            - name: work
+              mountPath: /var/lib/plugin
+          {{- end }}
+      {{- if $p.workDirEnv }}
+      volumes:
+        - name: work
+          {{- if eq $v.workDir.type "pvc" }}
+          persistentVolumeClaim:
+            claimName: {{ $name }}-work
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ $v.workDir.size }}
+          {{- end }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" $root "component" $p.name) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ur.selectorLabels" (dict "root" $root "component" $p.name) | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ int $p.port }}
+      targetPort: grpc
+{{- end }}
+{{- end }}

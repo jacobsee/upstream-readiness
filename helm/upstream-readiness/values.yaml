@@ -1,0 +1,127 @@
+# Images built by docker-bake.hcl, named upstream-readiness-<component>.
+image:
+  registry: ghcr.io/jacobsee
+  # Defaults to the chart's appVersion. Use a new tag per build: the
+  # orchestrator re-registers plugins when a plugin's image reference
+  # changes, which a re-pushed tag doesn't do.
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+openshift:
+  # Leaves runAsUser / runAsGroup / fsGroup unset so the restricted-v2 SCC
+  # assigns them. Exposes nothing by itself; see `route`.
+  enabled: false
+
+# The orchestrator has no authentication, and its API can start steps that
+# run shell commands. Both of these stay off unless something in front of
+# them handles access.
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  annotations: {}
+  tls: []
+
+route:
+  enabled: false
+  host: ""
+  annotations: {}
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+
+# Always one replica: run events are published in-process, so a second
+# pod's SSE clients would miss events from steps running on the first.
+orchestrator:
+  resources: {}
+
+# Always one replica each: the orchestrator holds one connection per
+# plugin, and a plugin's startup sweep assumes it owns its work dir.
+plugins:
+  greeter:
+    enabled: true
+    resources: {}
+  genericGoDep:
+    enabled: true
+    resources: {}
+    # Scratch space is removed when each Execute call returns.
+    workDir:
+      type: emptyDir # emptyDir | pvc
+      size: 50Gi
+      storageClass: ""
+  upstreamRebase:
+    enabled: true
+    resources: {}
+    # Resume cache for suspended rebases. On a pvc it survives restarts; a
+    # lost copy only means the resume replays from scratch.
+    workDir:
+      type: pvc # emptyDir | pvc
+      size: 100Gi
+      storageClass: ""
+
+# One Postgres per owner, as in docker-compose.yml. Each entry is bundled
+# while `enabled`, and skipped when its owner is disabled. To use an
+# external database set `enabled: false` and name a Secret holding the DSN
+# in externalDsnSecret. `temporal` instead uses temporal.externalDatabase.
+postgres:
+  image:
+    repository: postgres
+    tag: "17"
+  databases:
+    orchestrator:
+      enabled: true
+      persistence: { enabled: true, size: 10Gi, storageClass: "" }
+      externalDsnSecret: { name: "", key: dsn }
+      resources: {}
+    genericGoDep:
+      enabled: true
+      persistence: { enabled: true, size: 10Gi, storageClass: "" }
+      externalDsnSecret: { name: "", key: dsn }
+      resources: {}
+    upstreamRebase:
+      enabled: true
+      persistence: { enabled: true, size: 10Gi, storageClass: "" }
+      externalDsnSecret: { name: "", key: dsn }
+      resources: {}
+    temporal:
+      enabled: true
+      persistence: { enabled: true, size: 10Gi, storageClass: "" }
+      resources: {}
+
+temporal:
+  # false: use the Temporal at `address`, which must have a `default`
+  # namespace. auto-setup is a single-pod server; production should run a
+  # real Temporal cluster and point `address` at it.
+  enabled: true
+  address: ""
+  image:
+    repository: temporalio/auto-setup
+    tag: 1.28.0
+  # Used when postgres.databases.temporal.enabled is false. The user must
+  # be able to create the temporal and temporal_visibility databases.
+  externalDatabase:
+    host: ""
+    port: 5432
+    user: temporal
+    passwordSecret: { name: "", key: password }
+  resources: {}
+  # Workflow history includes instance configs, SSH keys among them, so
+  # treat access to this UI as access to those keys.
+  ui:
+    enabled: true
+    image:
+      repository: temporalio/ui
+      tag: 2.40.0
+    resources: {}
+
+workflows:
+  # Filename -> file contents. Generate with hack/deploy/workflow-values.sh.
+  # Changing this restarts the orchestrator, which interrupts running steps
+  # (see the README). With no files, stored workflows are left as they are.
+  files: {}
+
+networkPolicy:
+  # Plugins accept traffic only from the orchestrator, each database only
+  # from its owner, and Temporal only from the orchestrator and its UI.
+  enabled: true

@@ -46,3 +46,38 @@ steps:
 		t.Errorf("step a params = %s", a.Params)
 	}
 }
+
+// The chart mounts workflows from a ConfigMap, whose volume holds a
+// timestamped directory, a ..data symlink to it, and a symlink per key.
+func TestLoadDirReadsConfigMapVolumeLayout(t *testing.T) {
+	dir := t.TempDir()
+	stamped := "..2026_01_01_00_00_00.123456789"
+	if err := os.Mkdir(filepath.Join(dir, stamped), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	yaml := `
+id: wf
+display_name: WF
+steps:
+  - id: a
+    plugin: p
+    instance: i
+    action: run
+`
+	if err := os.WriteFile(filepath.Join(dir, stamped, "wf.yaml"), []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(stamped, filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..data", "wf.yaml"), filepath.Join(dir, "wf.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	defs, err := LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(defs) != 1 || defs[0].ID != "wf" {
+		t.Fatalf("got %+v", defs)
+	}
+}

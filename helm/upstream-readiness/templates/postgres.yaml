@@ -1,0 +1,117 @@
+{{- $root := . -}}
+{{- $fullname := include "ur.fullname" . -}}
+{{- range $key, $t := include "ur.postgresTable" . | fromYaml }}
+{{- if include "ur.postgresBundled" (dict "root" $root "key" $key) }}
+{{- $db := index $root.Values.postgres.databases $key }}
+{{- $name := printf "%s-%s" $fullname $t.name }}
+{{- $existing := lookup "v1" "Secret" $root.Release.Namespace $name }}
+{{- $password := randAlphaNum 32 }}
+{{- if $existing }}
+{{- $password = index $existing.data "password" | b64dec }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" $root "component" $t.name) | nindent 4 }}
+  annotations:
+    # The StatefulSet's PVC outlives an uninstall, and its data only
+    # accepts this password.
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  password: {{ $password | b64enc | quote }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" $root "component" $t.name) | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ur.selectorLabels" (dict "root" $root "component" $t.name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ur.selectorLabels" (dict "root" $root "component" $t.name) | nindent 8 }}
+    spec:
+      {{- include "ur.podCommon" (dict "root" $root "uid" 999) | nindent 6 }}
+      containers:
+        - name: postgres
+          image: {{ printf "%s:%s" $root.Values.postgres.image.repository $root.Values.postgres.image.tag }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          env:
+            - name: POSTGRES_USER
+              value: {{ $t.user }}
+            - name: POSTGRES_DB
+              value: {{ $t.user }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $name }}
+                  key: password
+            # A subdirectory, since initdb refuses a volume root holding
+            # lost+found.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-q", "-h", "127.0.0.1", "-U", {{ $t.user | quote }}, "-d", {{ $t.user | quote }}]
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-q", "-h", "127.0.0.1", "-U", {{ $t.user | quote }}, "-d", {{ $t.user | quote }}]
+            periodSeconds: 10
+          {{- include "ur.containerSecurityContext" (dict "readOnly" false) | nindent 10 }}
+          {{- with $db.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      {{- if not $db.persistence.enabled }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- end }}
+  {{- if $db.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with $db.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $db.persistence.size }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" $root "component" $t.name) | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "ur.selectorLabels" (dict "root" $root "component" $t.name) | nindent 4 }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+{{- end }}
+{{- end }}

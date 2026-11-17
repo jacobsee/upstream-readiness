@@ -1235,6 +1235,12 @@ docker-compose.yml                           orchestrator postgres + plugin-owne
 temporal/dynamicconfig/development-sql.yaml  Temporal auto-setup config (empty map → defaults)
 
 hack/backup/                                 backup.sh and restore.sh for local state (see "Backup and restore")
+hack/docker/nss-entrypoint.sh                gives an arbitrary UID a passwd entry in the git plugin images (ssh requires one)
+hack/deploy/workflow-values.sh               turns a workflow directory into a Helm values file
+
+orchestrator/Dockerfile, plugin-*/Dockerfile one image per binary; every build uses the repo root as its context
+docker-bake.hcl                              builds all four images
+helm/upstream-readiness/                     Helm chart (see "Deploying to Kubernetes or OpenShift")
 ```
 
 ---
@@ -1504,6 +1510,52 @@ only go forward, and an older binary doesn't detect a newer schema.
 
 Databases hosted outside Compose (`--pg-dsn` pointing elsewhere) aren't
 covered.
+
+---
+
+## Deploying to Kubernetes or OpenShift
+
+### Build the images
+
+Every image builds from the repo root, because `go.mod` `replace`
+directives and the `@pluginkit` Vite alias reach across modules.
+
+```bash
+REGISTRY=registry.example.com/team TAG=0.1.0 docker buildx bake --push
+```
+
+The git plugin images keep the Go toolchain, git, ssh, make, rsync and
+jq, and set `GOTOOLCHAIN=auto` so a repo can ask for a newer Go. Add what
+your repos' make targets need with `--set '*.args.EXTRA_APT_PACKAGES=...'`.
+
+### Install
+
+```bash
+helm upgrade --install ur helm/upstream-readiness \
+  --namespace upstream-readiness --create-namespace \
+  --set image.registry=registry.example.com/team \
+  -f <(sh hack/deploy/workflow-values.sh workflows)
+kubectl -n upstream-readiness port-forward svc/ur-upstream-readiness-orchestrator 8080:8080
+```
+
+The chart creates no Ingress or Route unless you enable one. All Services
+are ClusterIP, and port-forwarding is enough to use it.
+
+| Value | Default | Purpose |
+|---|---|---|
+| `image.registry`, `image.tag` | `ghcr.io/jacobsee`, appVersion | Where the four images come from. |
+| `openshift.enabled` | `false` | Leaves `runAsUser`, `runAsGroup` and `fsGroup` unset so the `restricted-v2` SCC assigns them. |
+| `ingress.enabled` | `false` | Optional Ingress to the orchestrator. |
+| `route.enabled` | `false` | Optional OpenShift Route to the orchestrator. |
+| `plugins.<name>.enabled` | `true` | Deploys and registers a plugin (`greeter`, `genericGoDep`, `upstreamRebase`). |
+| `plugins.<name>.workDir` | `emptyDir` for go-dep, `pvc` for rebase | Scratch volume, mounted at `/var/lib/plugin` with the work dir at `/var/lib/plugin/work`. |
+| `postgres.databases.<name>.enabled` | `true` | Runs a `postgres:17` StatefulSet for that owner. |
+| `postgres.databases.<name>.externalDsnSecret` | unset | Secret holding the DSN when `enabled` is `false`. |
+| `temporal.enabled`, `temporal.address` | `true`, unset | Runs `temporalio/auto-setup`, or uses an external Temporal, which must have a `default` namespace. |
+| `temporal.externalDatabase` | unset | Database for the bundled Temporal when `postgres.databases.temporal.enabled` is `false`. |
+| `temporal.ui.enabled` | `true` | Runs the Temporal Web UI. |
+| `workflows.files` | empty | Workflow files, filename to contents. |
+| `networkPolicy.enabled` | `true` | Plugins accept traffic only from the orchestrator, each database only from its owner, Temporal only from the orchestrator and its UI. |
 
 ---
 
@@ -1831,3 +1883,4 @@ the first connection. Populate `ssh_known_hosts` for production use.
 
 - **Clean AI interface**
 - **Auth & Identity**
+- **Workflow reload without a restart**

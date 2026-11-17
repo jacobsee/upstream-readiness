@@ -1,0 +1,21 @@
+# Every image builds with the repo root as its context, because go.mod
+# replace directives and the @pluginkit Vite alias reach across modules.
+.git
+.claude
+**/.DS_Store
+**/node_modules
+**/web/dist
+*.md
+
+# hack/backup output holds SSH private keys.
+backups
+
+# Workflow files reach the orchestrator through the chart's ConfigMap.
+workflows
+
+helm
+temporal
+docker-compose.yml
+docker-bake.hcl
+hack/backup
+hack/deploy

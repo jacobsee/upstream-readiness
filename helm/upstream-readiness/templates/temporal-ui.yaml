@@ -1,0 +1,75 @@
+{{- if .Values.temporal.ui.enabled -}}
+{{- $name := printf "%s-temporal-ui" (include "ur.fullname" .) -}}
+{{- $image := printf "%s:%s" .Values.temporal.ui.image.repository .Values.temporal.ui.image.tag -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "temporal-ui") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ur.selectorLabels" (dict "root" . "component" "temporal-ui") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ur.selectorLabels" (dict "root" . "component" "temporal-ui") | nindent 8 }}
+    spec:
+      {{- include "ur.podCommon" (dict "root" . "uid" 1000) | nindent 6 }}
+      # The UI renders its config file at startup, inside a directory an
+      # arbitrary UID can't write to. Give it a writable copy.
+      initContainers:
+        - name: copy-home
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c", "cp -R /home/ui-server/. /writable/"]
+          {{- include "ur.containerSecurityContext" (dict "readOnly" false) | nindent 10 }}
+          volumeMounts:
+            - name: home
+              mountPath: /writable
+      containers:
+        - name: temporal-ui
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: TEMPORAL_ADDRESS
+              value: {{ include "ur.temporalAddress" . | quote }}
+            - name: TEMPORAL_CORS_ORIGINS
+              value: http://localhost:8233
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 10
+          {{- include "ur.containerSecurityContext" (dict "readOnly" false) | nindent 10 }}
+          {{- with .Values.temporal.ui.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: home
+              mountPath: /home/ui-server
+      volumes:
+        - name: home
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "temporal-ui") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ur.selectorLabels" (dict "root" . "component" "temporal-ui") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8233
+      targetPort: http
+{{- end }}

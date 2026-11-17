@@ -1,0 +1,126 @@
+{{- if .Values.temporal.enabled -}}
+{{- $fullname := include "ur.fullname" . -}}
+{{- $name := printf "%s-temporal" $fullname -}}
+{{- $bundled := include "ur.postgresBundled" (dict "root" . "key" "temporal") -}}
+{{- $ext := .Values.temporal.externalDatabase -}}
+{{- if and (not $bundled) (or (not $ext.host) (not $ext.passwordSecret.name)) -}}
+{{- fail "postgres.databases.temporal.enabled=false requires temporal.externalDatabase.host and passwordSecret.name" -}}
+{{- end -}}
+{{- $image := printf "%s:%s" .Values.temporal.image.repository .Values.temporal.image.tag -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-dynamicconfig
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "temporal") | nindent 4 }}
+data:
+  # An empty mapping: built-in defaults for every setting.
+  development-sql.yaml: |
+    {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "temporal") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ur.selectorLabels" (dict "root" . "component" "temporal") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ur.selectorLabels" (dict "root" . "component" "temporal") | nindent 8 }}
+    spec:
+      {{- include "ur.podCommon" (dict "root" . "uid" 1000) | nindent 6 }}
+      # The server renders its config file at startup, inside a directory
+      # an arbitrary UID can't write to. Give it a writable copy.
+      initContainers:
+        - name: copy-config
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c", "cp -R /etc/temporal/config/. /writable/"]
+          {{- include "ur.containerSecurityContext" (dict "readOnly" false) | nindent 10 }}
+          volumeMounts:
+            - name: config
+              mountPath: /writable
+      containers:
+        - name: temporal
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: BIND_ON_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: DB
+              value: postgres12
+            - name: DB_PORT
+              value: {{ if $bundled }}"5432"{{ else }}{{ $ext.port | int | quote }}{{ end }}
+            - name: POSTGRES_SEEDS
+              value: {{ if $bundled }}{{ printf "%s-postgres-temporal" $fullname }}{{ else }}{{ $ext.host }}{{ end }}
+            - name: POSTGRES_USER
+              value: {{ if $bundled }}temporal{{ else }}{{ $ext.user }}{{ end }}
+            - name: POSTGRES_PWD
+              valueFrom:
+                secretKeyRef:
+                  {{- if $bundled }}
+                  name: {{ $fullname }}-postgres-temporal
+                  key: password
+                  {{- else }}
+                  name: {{ $ext.passwordSecret.name }}
+                  key: {{ $ext.passwordSecret.key | default "password" }}
+                  {{- end }}
+            - name: DYNAMIC_CONFIG_FILE_PATH
+              value: config/dynamicconfig/development-sql.yaml
+          ports:
+            - name: grpc
+              containerPort: 7233
+          startupProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 20
+            failureThreshold: 3
+          {{- include "ur.containerSecurityContext" (dict "readOnly" false) | nindent 10 }}
+          {{- with .Values.temporal.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/temporal/config
+            - name: dynamicconfig
+              mountPath: /etc/temporal/config/dynamicconfig
+              readOnly: true
+      volumes:
+        - name: config
+          emptyDir: {}
+        - name: dynamicconfig
+          configMap:
+            name: {{ $name }}-dynamicconfig
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "temporal") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ur.selectorLabels" (dict "root" . "component" "temporal") | nindent 4 }}
+  ports:
+    - name: grpc
+      port: 7233
+      targetPort: grpc
+{{- end }}

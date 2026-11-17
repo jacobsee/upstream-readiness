@@ -1,0 +1,6 @@
+apiVersion: v2
+name: upstream-readiness
+description: Durable, plugin-driven workflow engine with human-in-the-loop steps
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

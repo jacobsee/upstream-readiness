@@ -136,7 +136,18 @@ workflows/                   *.yaml workflow files loaded on orchestrator startu
 docker-compose.yml           orchestrator Postgres + plugin-owned Postgres + Temporal + Temporal Web UI
 temporal/                    Temporal dynamic config
 hack/backup/                 backup.sh / restore.sh: whole-database dumps of every app Postgres
+hack/docker/                 entrypoint giving arbitrary UIDs a passwd entry in the git plugin images
+hack/deploy/                 workflow-values.sh: workflow directory -> Helm values file
+docker-bake.hcl              builds every image; each Dockerfile uses the repo root as its context
+helm/upstream-readiness/     Helm chart: orchestrator, plugins, bundled-or-external Postgres + Temporal
 ```
+
+The chart runs the orchestrator and every plugin as exactly one replica
+with the `Recreate` strategy. `runbus` is in-process, the Temporal worker
+lives in the orchestrator, and a plugin's startup sweep assumes it owns
+its work dir, so don't add a `replicas` value without changing those first.
+Exposure stays opt-in: no Ingress or Route by default, because the
+orchestrator has no authentication.
 
 Each plugin embeds its `web/dist/` output into its Go binary via
 `//go:embed all:web/dist`. **Rebuild `web/dist` before rebuilding the
@@ -244,6 +255,10 @@ If a plugin needs another shared bare import, add it to all three.
 4. Embed `web/dist` into the Go binary with `//go:embed all:web/dist`.
 5. Add the plugin's gRPC endpoint to the orchestrator's `--plugins`
    flag.
+6. Add a `Dockerfile` (root build context) and a `docker-bake.hcl` target,
+   then add the plugin to `ur.pluginTable` in the chart's `_helpers.tpl`
+   and to `plugins` in `values.yaml`. If it owns a Postgres, also add it
+   to `ur.postgresTable` and `postgres.databases`, under the same key.
 
 ---
 

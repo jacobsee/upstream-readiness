@@ -1,0 +1,19 @@
+{{- if .Values.workflows.files -}}
+{{- range $name, $content := .Values.workflows.files -}}
+{{- /* The loader reads top-level *.yaml only and would silently skip anything else. */ -}}
+{{- if not (regexMatch "^[-._a-zA-Z0-9]+\\.yaml$" $name) -}}
+{{- fail (printf "workflows.files: %q must be a plain file name ending in .yaml" $name) -}}
+{{- end -}}
+{{- if not (kindIs "string" $content) -}}
+{{- fail (printf "workflows.files: %q must hold the file's contents as a string" $name) -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ur.fullname" . }}-workflows
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "orchestrator") | nindent 4 }}
+data:
+  {{- toYaml .Values.workflows.files | nindent 2 }}
+{{- end }}

@@ -1,0 +1,108 @@
+{{- $root := . -}}
+{{- $fullname := include "ur.fullname" . -}}
+{{- $endpoints := list -}}
+{{- $waits := list -}}
+{{- $pluginRefs := list -}}
+{{- range $key, $p := include "ur.pluginTable" . | fromYaml -}}
+{{- if (index $root.Values.plugins $key).enabled -}}
+{{- $host := printf "%s-%s" $fullname $p.name -}}
+{{- $endpoints = append $endpoints (printf "%s:%d" $host (int $p.port)) -}}
+{{- $waits = append $waits (printf "until nc -z -w 2 %s %d; do echo waiting for %s; sleep 2; done" $host (int $p.port) $p.name) -}}
+{{- $pluginRefs = append $pluginRefs (include "ur.image" (dict "root" $root "name" $p.image)) -}}
+{{- end -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-orchestrator
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "orchestrator") | nindent 4 }}
+spec:
+  # Fixed at one, and never two at once during a rollout: see
+  # orchestrator in values.yaml.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ur.selectorLabels" (dict "root" . "component" "orchestrator") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ur.selectorLabels" (dict "root" . "component" "orchestrator") | nindent 8 }}
+      annotations:
+        # Workflow files and plugin manifests are only read at startup.
+        checksum/workflows: {{ toYaml .Values.workflows.files | sha256sum }}
+        checksum/plugins: {{ join "," $pluginRefs | sha256sum }}
+    spec:
+      {{- include "ur.podCommon" (dict "root" . "uid" 65532) | nindent 6 }}
+      {{- if $waits }}
+      # A plugin that doesn't answer during startup is skipped and stays
+      # unregistered until the next restart, so wait for all of them first.
+      initContainers:
+        - name: wait-for-plugins
+          image: {{ include "ur.image" (dict "root" . "name" "orchestrator") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c", {{ join "; " $waits | quote }}]
+          {{- include "ur.containerSecurityContext" (dict "readOnly" true) | nindent 10 }}
+      {{- end }}
+      containers:
+        - name: orchestrator
+          image: {{ include "ur.image" (dict "root" . "name" "orchestrator") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --addr=:8080
+            - --plugins={{ join "," $endpoints }}
+            {{- if .Values.workflows.files }}
+            - --workflows=/etc/upstream-readiness/workflows
+            {{- end }}
+          env:
+            {{- include "ur.postgresEnv" (dict "root" . "key" "orchestrator") | nindent 12 }}
+            - name: TEMPORAL_ADDRESS
+              value: {{ include "ur.temporalAddress" . | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+          startupProbe:
+            httpGet: { path: /api/plugins, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /api/plugins, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/plugins, port: http }
+            periodSeconds: 20
+            failureThreshold: 3
+          {{- include "ur.containerSecurityContext" (dict "readOnly" true) | nindent 10 }}
+          {{- with .Values.orchestrator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.workflows.files }}
+          volumeMounts:
+            - name: workflows
+              mountPath: /etc/upstream-readiness/workflows
+              readOnly: true
+          {{- end }}
+      {{- if .Values.workflows.files }}
+      volumes:
+        - name: workflows
+          configMap:
+            name: {{ $fullname }}-workflows
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-orchestrator
+  labels:
+    {{- include "ur.labels" (dict "root" . "component" "orchestrator") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ur.selectorLabels" (dict "root" . "component" "orchestrator") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
