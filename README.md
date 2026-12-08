@@ -837,6 +837,33 @@ order:
    or delete it. You can also skip the whole commit with a reason.
    Answers with conflict markers left in are rejected.
 
+**Earlier resolutions are hints, not copies.** A resolution answers one
+specific question - these three sides, this upstream - so replaying it
+against a different upstream silently reverts whatever upstream changed
+in that file. The fingerprint in step 1 prevents that automatically; the
+per-file hints in step 3 are the path around it, so they are handled
+explicitly. Each hint is compared against the upstream side recorded
+with it (recovered from the conflict stored under the same fingerprint):
+
+- **Unchanged upstream** → offered as *Use earlier resolution*: it is
+  still answering the same question.
+- **Upstream moved** → offered as *Merge earlier resolution*: the edit
+  the hint made is three-way merged onto the current upstream, keeping
+  upstream's new code and leaving markers where the two genuinely
+  disagree. Never a verbatim paste.
+- **No record of what it was written against** → shown as a label, not
+  a button.
+
+**Saving is checked for silent reverts.** Whatever produced the content
+- a hint, rerere, hand editing, a future AI resolver - `resolution_save`
+refuses an answer that drops lines present on the upstream side and in
+neither the merge base nor the fork side. Those lines are upstream work
+the fork never had an opinion about, so removing them is not resolving a
+conflict. The response names the lines and the panel offers an explicit
+"removing this upstream code is intended" confirmation
+(`allow_upstream_drops`) for the cases where it really is. Comparison is
+on trimmed lines, so reindenting is not a drop.
+
 **Decisions** are keyed by commit SHA. A `carry` decision also covers
 later commits with the identical subject, since re-picked commits get
 new SHAs every rebase. This fallback can only keep a commit, never drop

@@ -270,6 +270,7 @@ is a load-bearing convention; the docs are the design document, not a
 retrofit.
 
 Trigger conditions:
+
 - New / removed / renamed MFE slot → update the slots table in the
   README and any references in this file.
 - Proto changes (fields added/removed, RPCs changed) → update the
@@ -393,6 +394,19 @@ skipped silently.
 (per-run tables keyed by `workflow_run_id`, reusable answers keyed by
 `(workflow_id, step_id, …)`). Its step-runtime / resolution slots pass
 `runId` to `pluginApi.execute` to read per-run state.
+
+**A saved conflict resolution is only valid for the exact conflict it
+answered.** It is a whole-file post-image, so applying one recorded
+against upstream A to a conflict on upstream B reverts everything A→B
+changed in that file - and nothing downstream notices, because the
+result still compiles and the carry still looks applied. The fingerprint
+(`gitrebase.Fingerprint`, over all three index stages) is what makes
+automatic reuse safe; if you add any other way to reach a stored
+resolution - a hint, a "same subject" lookup, an AI resolver - it must
+either verify the upstream side matches or port the answer with
+`gitrebase.MergeThreeWay` rather than copying it. `FindUpstreamDrops`
+in `resolution_save` is the backstop for all of them; don't route around
+it.
 
 ## When you're stuck
 

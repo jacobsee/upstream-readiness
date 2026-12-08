@@ -7,7 +7,7 @@ RUN npm ci
 COPY orchestrator/web/ ./
 RUN npm run build
 
-FROM golang:1.25-bookworm AS build
+FROM golang:1.27-bookworm AS build
 WORKDIR /src/orchestrator
 COPY proto/ /src/proto/
 COPY orchestrator/go.mod orchestrator/go.sum ./

@@ -437,6 +437,29 @@ func (s *Store) GetConflict(ctx context.Context, id string) (*Conflict, error) {
 	return &c, nil
 }
 
+// ConflictByFingerprint returns the most recently captured conflict with
+// this fingerprint, or nil. A resolution is stored keyed by fingerprint
+// but holds only the answer, not the question; this recovers the question
+// - in particular the upstream side the answer was written against, which
+// is what makes it safe (or not) to reuse the answer somewhere else.
+func (s *Store) ConflictByFingerprint(ctx context.Context, workflowID, stepID, fingerprint string) (*Conflict, error) {
+	var c Conflict
+	var files []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT conflict_id, workflow_run_id, step_id, workflow_id, ordinal, orig_sha, subject, fingerprint, files, status, created_at, resolved_at
+		  FROM conflicts WHERE workflow_id=$1 AND step_id=$2 AND fingerprint=$3
+		 ORDER BY created_at DESC LIMIT 1
+	`, workflowID, stepID, fingerprint).Scan(&c.ConflictID, &c.WorkflowRunID, &c.StepID, &c.WorkflowID, &c.Ordinal, &c.OrigSHA, &c.Subject, &c.Fingerprint, &files, &c.Status, &c.CreatedAt, &c.ResolvedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.Files = json.RawMessage(files)
+	return &c, nil
+}
+
 // OpenConflictID returns the id of the run's open conflict, or "".
 func (s *Store) OpenConflictID(ctx context.Context, runID, stepID string) (string, error) {
 	var id string

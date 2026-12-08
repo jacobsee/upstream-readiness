@@ -15,7 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/jacobsee/upstream-readiness/plugin-upstream-rebase/internal/gitrebase"
 	"github.com/jacobsee/upstream-readiness/plugin-upstream-rebase/internal/store"
@@ -141,17 +143,125 @@ func (s *Rebaser) handleConflictGet(ctx context.Context, req *pluginpb.ExecuteRe
 	if err != nil {
 		return err
 	}
-	filtered := hints[:0]
-	for _, h := range hints {
-		if h.Fingerprint != c.Fingerprint {
-			filtered = append(filtered, h)
-		}
+	prepared, err := s.prepareHints(ctx, c, hints)
+	if err != nil {
+		return err
 	}
 	return execstream.SendFinalJSON(stream, map[string]any{
 		"conflict": c,
 		"saved":    saved,
-		"hints":    filtered,
+		"hints":    prepared,
 	})
+}
+
+// hintFile is one path of an earlier resolution, prepared for reuse
+// against the conflict in hand.
+type hintFile struct {
+	Content *string `json:"content,omitempty"`
+	Deleted bool    `json:"deleted,omitempty"`
+	Take    string  `json:"take,omitempty"`
+	// Stale reports that upstream's side of this path has moved since the
+	// hint was recorded, so taking Content verbatim would revert whatever
+	// upstream did in the meantime.
+	Stale bool `json:"stale"`
+	// Merged is Content ported onto the current upstream side with a
+	// three-way merge. Present only when Stale and the port was possible;
+	// MergeConflicts says it still carries markers for a human to finish.
+	Merged         *string `json:"merged,omitempty"`
+	MergeConflicts bool    `json:"merge_conflicts,omitempty"`
+}
+
+type hintOut struct {
+	ResolutionID string              `json:"resolution_id"`
+	Subject      string              `json:"subject"`
+	Kind         string              `json:"kind"`
+	ResolvedBy   string              `json:"resolved_by"`
+	CreatedInRun string              `json:"created_in_run"`
+	UpdatedAt    time.Time           `json:"updated_at"`
+	UseCount     int                 `json:"use_count"`
+	Files        map[string]hintFile `json:"files"`
+	// StalePaths lists the paths of Files whose upstream side moved.
+	StalePaths []string `json:"stale_paths,omitempty"`
+}
+
+// prepareHints turns earlier resolutions of the same commit into reuse
+// candidates for this conflict.
+//
+// A resolution is a whole-file answer to one specific question: these
+// three sides, this upstream. Replaying it against a different upstream
+// silently reverts everything upstream changed in that file, which is
+// invisible in the result. So each hint is compared against the upstream
+// side it was recorded with, and where that has moved the hint is marked
+// stale and carries a three-way merge onto the current upstream instead
+// of inviting a verbatim paste.
+func (s *Rebaser) prepareHints(ctx context.Context, c *store.Conflict, hints []store.Resolution) ([]hintOut, error) {
+	var current []gitrebase.ConflictFile
+	if err := json.Unmarshal(c.Files, &current); err != nil {
+		return nil, fmt.Errorf("decode conflict files: %w", err)
+	}
+	ours := make(map[string]*string, len(current))
+	for _, f := range current {
+		if !f.Binary {
+			ours[f.Path] = f.Ours
+		}
+	}
+
+	out := []hintOut{}
+	for _, h := range hints {
+		if h.Fingerprint == c.Fingerprint || h.Kind != "files" {
+			continue
+		}
+		var files map[string]gitrebase.FileResolution
+		if err := json.Unmarshal(h.Files, &files); err != nil {
+			continue // a hint we can't read is a hint we don't offer
+		}
+		// The conflict this hint answered, for the upstream side it saw.
+		recorded := map[string]*string{}
+		if hc, err := s.Store.ConflictByFingerprint(ctx, h.WorkflowID, h.StepID, h.Fingerprint); err != nil {
+			return nil, err
+		} else if hc != nil {
+			var hcFiles []gitrebase.ConflictFile
+			if err := json.Unmarshal(hc.Files, &hcFiles); err == nil {
+				for _, f := range hcFiles {
+					recorded[f.Path] = f.Ours
+				}
+			}
+		}
+
+		prepared := hintOut{
+			ResolutionID: h.ResolutionID, Subject: h.Subject, Kind: h.Kind, ResolvedBy: h.ResolvedBy,
+			CreatedInRun: h.CreatedInRun, UpdatedAt: h.UpdatedAt, UseCount: h.UseCount,
+			Files: map[string]hintFile{},
+		}
+		for path, fr := range files {
+			curOurs, inConflict := ours[path]
+			if !inConflict {
+				continue // not a path we're being asked about now
+			}
+			hf := hintFile{Content: fr.Content, Deleted: fr.Deleted, Take: fr.Take}
+			was := recorded[path]
+			// No record of what it was written against, or upstream has
+			// moved: either way this content cannot be trusted verbatim.
+			hf.Stale = was == nil || curOurs == nil || *was != *curOurs
+			if hf.Stale && fr.Content != nil && was != nil && curOurs != nil {
+				// A hint that won't port is a hint we don't offer; it must
+				// not take the whole conflict panel down with it.
+				if merged, conflicted, err := gitrebase.MergeThreeWay(*was, *curOurs, *fr.Content); err == nil {
+					hf.Merged, hf.MergeConflicts = &merged, conflicted
+				}
+			}
+			if hf.Stale {
+				prepared.StalePaths = append(prepared.StalePaths, path)
+			}
+			prepared.Files[path] = hf
+		}
+		if len(prepared.Files) == 0 {
+			continue
+		}
+		sort.Strings(prepared.StalePaths)
+		out = append(out, prepared)
+	}
+	return out, nil
 }
 
 // resolution_save: answer a conflict. kind "files" must cover every
@@ -163,6 +273,9 @@ func (s *Rebaser) handleResolutionSave(ctx context.Context, req *pluginpb.Execut
 		Files      map[string]gitrebase.FileResolution `json:"files"`
 		Reason     string                              `json:"reason"`
 		ResolvedBy string                              `json:"resolved_by"`
+		// AllowUpstreamDrops confirms that dropping upstream-only lines
+		// is deliberate. Without it such a resolution is refused.
+		AllowUpstreamDrops bool `json:"allow_upstream_drops"`
 	}
 	if err := decodePayload(req, &body); err != nil {
 		return err
@@ -207,6 +320,28 @@ func (s *Rebaser) handleResolutionSave(ctx context.Context, req *pluginpb.Execut
 		}
 		if len(missing) > 0 {
 			return fmt.Errorf("resolution must cover every conflicted path; missing: %s", strings.Join(missing, ", "))
+		}
+		// A resolution that removes lines only the upstream side had is
+		// not resolving a conflict, it is reverting upstream - the
+		// signature of an answer written against an older base. Refuse
+		// it unless the human says it is intended.
+		if !body.AllowUpstreamDrops {
+			var drops []gitrebase.UpstreamDrop
+			for _, f := range conflictFiles {
+				fr := body.Files[f.Path]
+				if fr.Content == nil {
+					continue // take=ours|theirs and delete are explicit choices
+				}
+				if d := gitrebase.FindUpstreamDrops(f, *fr.Content); d != nil {
+					drops = append(drops, *d)
+				}
+			}
+			if len(drops) > 0 {
+				return execstream.SendFinalJSON(stream, map[string]any{
+					"rejected":       "upstream_drops",
+					"upstream_drops": drops,
+				})
+			}
 		}
 	default:
 		return errors.New(`kind must be "files" or "skip"`)

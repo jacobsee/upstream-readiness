@@ -363,7 +363,9 @@ function ResolutionPanel({ pluginApi, slotContext }) {
       await slotContext.onResolve({ action: "continue" });
     } catch (e) {
       setError(String(e));
-      reload();
+      // A refusal that the human can override is not a failure: keep the
+      // editor exactly as it is so they can confirm or change their mind.
+      if (!(e instanceof NeedsConfirmation)) reload();
     } finally {
       setBusy(false);
     }
@@ -561,6 +563,10 @@ function DecisionForm({ pluginApi, slotContext, pending, busy, who, onDone }) {
   );
 }
 
+// NeedsConfirmation is a save the server refused but the human may
+// override - as opposed to a save that was simply wrong.
+class NeedsConfirmation extends Error {}
+
 function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone }) {
   const { workflowId, stepId, instanceId, runId } = slotContext ?? {};
   const [data, setData] = useState(null);
@@ -568,6 +574,8 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
   const [choices, setChoices] = useState({}); // path → { mode: edit|ours|theirs|delete, content }
   const [skip, setSkip] = useState(false);
   const [reason, setReason] = useState("");
+  const [drops, setDrops] = useState(null); // upstream-only lines this answer would remove
+  const [allowDrops, setAllowDrops] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -602,7 +610,7 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
   const unresolved = files.filter((f) => choices[f.path]?.mode === "edit" && hasMarkers(choices[f.path]?.content ?? ""));
   const canSave = skip ? reason.trim().length > 0 : unresolved.length === 0;
 
-  const save = () => {
+  const save = async () => {
     const body = { conflict_id: conflictId, resolved_by: who, reason };
     if (skip) {
       body.kind = "skip";
@@ -615,8 +623,15 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
         else if (ch.mode === "delete") body.files[f.path] = { deleted: true };
         else body.files[f.path] = { take: ch.mode };
       });
+      if (allowDrops) body.allow_upstream_drops = true;
     }
-    return pluginApi.execute("resolution_save", body, { instanceId, workflowId, stepId, runId });
+    const out = await pluginApi.execute("resolution_save", body, { instanceId, workflowId, stepId, runId });
+    if (out?.rejected === "upstream_drops") {
+      setDrops(out.upstream_drops ?? []);
+      throw new NeedsConfirmation("This resolution removes code only the new upstream has - see below.");
+    }
+    setDrops(null);
+    return out;
   };
 
   return (
@@ -630,8 +645,39 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
       </StackItem>
       {data.hints?.length > 0 && (
         <StackItem>
-          <Alert variant="info" isInline title={`This commit was resolved ${data.hints.length} time(s) before against a different base`}>
-            Earlier resolutions are shown per file below as a starting point.
+          <Alert
+            variant={data.hints.some((h) => h.stale_paths?.length) ? "warning" : "info"}
+            isInline
+            title={`This commit was resolved ${data.hints.length} time(s) before`}
+          >
+            {data.hints.some((h) => h.stale_paths?.length)
+              ? `Upstream has moved since some of those answers were recorded. Those are offered below as a
+                 merge onto the current upstream rather than a copy - taking one verbatim would revert
+                 whatever upstream changed in the meantime.`
+              : "Earlier resolutions are shown per file below as a starting point."}
+          </Alert>
+        </StackItem>
+      )}
+      {drops?.length > 0 && (
+        <StackItem>
+          <Alert variant="danger" isInline title="This resolution would revert upstream changes">
+            <Content component="p">
+              These lines exist only on the new upstream side - the merge base and the fork commit both lack
+              them - and this answer drops them. That is the shape of a resolution written against an older
+              base: it applies cleanly, the carry looks right, and the upstream change is silently gone.
+            </Content>
+            {drops.map((d) => (
+              <div key={d.path} style={{ marginTop: 8 }}>
+                <code>{d.path}</code> - {d.count} line(s), for example:
+                <pre style={{ margin: "4px 0", fontSize: 12, whiteSpace: "pre-wrap" }}>{d.samples.join("\n")}</pre>
+              </div>
+            ))}
+            <Checkbox
+              id="allow-upstream-drops"
+              isChecked={allowDrops}
+              onChange={(_, v) => setAllowDrops(v)}
+              label="Removing this upstream code is intended - save anyway"
+            />
           </Alert>
         </StackItem>
       )}
@@ -743,13 +789,37 @@ function FileResolver({ file, choice, onChange, hints, hasMarkers }) {
                 {file.theirs != null && (
                   <SplitItem><Button variant="link" isInline onClick={() => onChange({ content: file.theirs })}>Start from fork commit</Button></SplitItem>
                 )}
-                {hints.filter((h) => h.file.content != null).map((h) => (
-                  <SplitItem key={h.id}>
-                    <Button variant="link" isInline onClick={() => onChange({ content: h.file.content })}>
-                      Use earlier resolution ({new Date(h.at).toLocaleDateString()})
-                    </Button>
-                  </SplitItem>
-                ))}
+                {hints.filter((h) => h.file.content != null).map((h) => {
+                  const when = new Date(h.at).toLocaleDateString();
+                  // Not stale: the upstream side is byte-for-byte what
+                  // this answer was written against, so it still applies.
+                  if (!h.file.stale) {
+                    return (
+                      <SplitItem key={h.id}>
+                        <Button variant="link" isInline onClick={() => onChange({ content: h.file.content })}>
+                          Use earlier resolution ({when})
+                        </Button>
+                      </SplitItem>
+                    );
+                  }
+                  if (h.file.merged == null) {
+                    return (
+                      <SplitItem key={h.id}>
+                        <Label isCompact color="orange">
+                          earlier resolution ({when}) can&apos;t be ported - upstream moved
+                        </Label>
+                      </SplitItem>
+                    );
+                  }
+                  return (
+                    <SplitItem key={h.id}>
+                      <Button variant="link" isInline onClick={() => onChange({ content: h.file.merged })}>
+                        Merge earlier resolution ({when})
+                        {h.file.merge_conflicts ? " - leaves markers to finish" : ""}
+                      </Button>
+                    </SplitItem>
+                  );
+                })}
               </Split>
             </StackItem>
           )}

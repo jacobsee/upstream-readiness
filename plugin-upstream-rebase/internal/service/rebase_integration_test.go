@@ -266,6 +266,37 @@ func TestRebaseEndToEnd(t *testing.T) {
 		t.Fatal("resolution with conflict markers was accepted")
 	}
 
+	// Keeping only the fork's side silently reverts what upstream did to
+	// this file - the shape of an answer written against an older base.
+	// Refused, with the dropped lines named.
+	reverting, _ := json.Marshal(map[string]any{"conflict_id": p.ConflictID, "kind": "files",
+		"files": map[string]any{"a.txt": map[string]string{"content": "line1\nFORK CHANGED\nline3\n"}}})
+	var rej struct {
+		Rejected string                   `json:"rejected"`
+		Drops    []gitrebase.UpstreamDrop `json:"upstream_drops"`
+	}
+	if err := json.Unmarshal(e.exec(run1, "resolution_save", reverting, nil, nil).terminal().GetFinal().GetResult(), &rej); err != nil {
+		t.Fatal(err)
+	}
+	if rej.Rejected != "upstream_drops" || len(rej.Drops) != 1 || len(rej.Drops[0].Samples) != 1 ||
+		rej.Drops[0].Samples[0] != "UPSTREAM CHANGED" {
+		t.Fatalf("reverting resolution was not refused: %+v", rej)
+	}
+
+	// The same answer goes through once the human says it is deliberate.
+	confirmed, _ := json.Marshal(map[string]any{"conflict_id": p.ConflictID, "kind": "files",
+		"allow_upstream_drops": true,
+		"files":                map[string]any{"a.txt": map[string]string{"content": "line1\nFORK CHANGED\nline3\n"}}})
+	var okRes struct {
+		Resolution *store.Resolution `json:"resolution"`
+	}
+	if err := json.Unmarshal(e.exec(run1, "resolution_save", confirmed, nil, nil).terminal().GetFinal().GetResult(), &okRes); err != nil {
+		t.Fatal(err)
+	}
+	if okRes.Resolution == nil {
+		t.Fatal("confirmed resolution was not saved")
+	}
+
 	resolved := "line1\nUPSTREAM CHANGED\nFORK CHANGED\nline3\n"
 	good, _ := json.Marshal(map[string]any{"conflict_id": p.ConflictID, "kind": "files",
 		"files": map[string]any{"a.txt": map[string]string{"content": resolved}}})

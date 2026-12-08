@@ -83,7 +83,7 @@ services:
       # The auto-setup image references this file by path but no longer
       # ships one by default; mount our own minimal (empty) config so
       # Temporal falls back to built-in defaults for every setting.
-      - ./temporal/dynamicconfig:/etc/temporal/config/dynamicconfig:ro
+      - ./temporal/dynamicconfig:/etc/temporal/config/dynamicconfig:z
     ports:
       - "7233:7233"
 

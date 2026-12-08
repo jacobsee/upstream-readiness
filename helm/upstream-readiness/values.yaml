@@ -40,7 +40,7 @@ orchestrator:
 # plugin, and a plugin's startup sweep assumes it owns its work dir.
 plugins:
   greeter:
-    enabled: true
+    enabled: false
     resources: {}
   genericGoDep:
     enabled: true
