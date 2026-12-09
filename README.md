@@ -835,7 +835,58 @@ order:
    file. For each file you can edit the merged result (markers,
    suggestion or earlier resolutions as starting points), take a side,
    or delete it. You can also skip the whole commit with a reason.
-   Answers with conflict markers left in are rejected.
+   Answers with conflict markers left in are rejected. If an answer
+   for this exact conflict is already saved (a save whose continue
+   didn't go through), the editor starts from it.
+
+**The conflict editor** (`web/src/CodeEditor.jsx`, `web/src/whitespace.js`)
+is built to keep whitespace intact:
+
+- **Hunk buttons.** Each conflict region gets a bar with *Take
+  upstream*, *Take fork*, *Both (upstream first)*, and *Both (fork
+  first)*. One click replaces the region, markers included, with those
+  lines, so you never hand-delete marker lines.
+- **Indentation.** Enter, Tab and auto-indent insert the file's indent
+  unit. That is always a tab for Go, Makefiles, `*.mk` and `go.mod`.
+  Other files follow the upstream side, and you can override the unit
+  per file. Tab indents rather than leaving the editor (Esc, then Tab,
+  moves focus on). Tabs and spaces are drawn (*Show whitespace*, on by
+  default), and trailing whitespace is always marked.
+- **Go files** are checked with gofmt (`go_format`, which calls
+  `go/format` in-process and runs nothing) as you type:
+  - parse errors are shown at their line;
+  - lines gofmt would change are flagged, with a quick fix;
+  - *Format (gofmt)* rewrites the whole file.
+
+  On save, a Go file that doesn't parse needs an explicit "not meant
+  to parse" confirmation, for testdata and the like.
+- **Other files** get an indentation-drift check. A line whose content
+  appears on some side of the conflict, but whose leading whitespace
+  matches none of them, is flagged, with that side's indentation as a
+  quick fix. *Fix indentation (N)* applies every unambiguous fix at
+  once.
+- **Diff against a side.** The editor can show the result as an inline
+  diff against upstream, the fork commit, or the base, with unchanged
+  stretches collapsed.
+
+**Correcting a saved answer.** A saved resolution can be revised in
+place, from **edit answer** on its row in the commit table (the
+step-runtime slot, including a finished or failed run's details) or
+**Edit** in the step's Memory tab. `resolution_get` loads the answer
+together with the conflict it answered (the newest capture of its
+fingerprint), so the editor shows every side again, pre-filled with
+the saved answer. `resolution_revise` replaces the answer and keeps
+the resolution's id, fingerprint and use count. It applies the same
+checks as `resolution_save`: coverage, no markers, no text for binary
+files, and refusing upstream drops unless confirmed. In the same
+transaction it deletes the rerere entries the old answer produced,
+since they would otherwise keep suggesting it. The next run that meets
+the conflict applies the revised answer and records fresh rerere
+entries, so the usual loop after a bad answer fails a later phase is:
+edit the answer, then rerun the workflow from the rebase step. If the
+run history holding the conflict has been wiped, the answer can still
+be revised, but the paths it covered can't change and the upstream-drop
+check can't run (the response reports `unchecked: "upstream_drops"`).
 
 **Earlier resolutions are hints, not copies.** A resolution answers one
 specific question - these three sides, this upstream - so replaying it
@@ -910,7 +961,9 @@ once it's empty:
     changes
   - a **Command history** expander covering every command of every
     execution, with full output (see *Command history* above)
-- `resolution`: the decision form or the conflict resolver, plus
+  - **edit answer** on rows a saved resolution answered (see
+    *Correcting a saved answer* above)
+- `resolution`: the decision form or the conflict editor, plus
   **Abort**.
 - `workflow-step-config`: the patch queue, and a **Memory** tab
   (described below).
@@ -918,6 +971,8 @@ once it's empty:
 **Memory and wiping it.** Each step's memory is its saved resolutions,
 decisions, and rerere cache. The **Memory** tab supports:
 
+- **Editing a resolution** in place (`resolution_revise`, see
+  *Correcting a saved answer* above).
 - **Selective deletion**: pick any mix of resolutions, decisions, and
   rerere entries and delete them (`memory_delete`).
 - **Scoped wipe**: wipe this step, or every rebase step of the workflow
@@ -1243,12 +1298,14 @@ plugin-generic-go-dep/                       realistic example plugin: bumps a G
 
 plugin-upstream-rebase/                      fork rebaser: merge -s ours + re-pick UPSTREAM commits, human-in-the-loop
   main.go                                    gRPC :9200 (MFE bundle served via GetAsset)
-  internal/gitrebase/                        git mechanics: classify, find previous rebase, enumerate, pick, conflicts, rerere
+  internal/gitrebase/                        git mechanics: classify, find previous rebase, enumerate, pick, conflicts, rerere, gofmt
   internal/service/rebase.go                 the rebase action (suspend/resume, completeness check, dependency phase)
-  internal/service/mfe.go                    MFE-backing actions (run_get, conflict_get, resolution_save, …)
+  internal/service/mfe.go                    MFE-backing actions (run_get, conflict_get, resolution_save, resolution_revise, go_format, …)
   internal/service/workdir.go                working-copy lifecycle: ReleaseStep, startup sweep
   internal/store/store.go                    plugin-owned Postgres
   web/src/RebasePanel.jsx                    MFE: instance-config, step-runtime (commit table), resolution, workflow-step-config
+  web/src/CodeEditor.jsx                     CodeMirror conflict editor: hunk buttons, indent unit, whitespace, lint, diff view
+  web/src/whitespace.js                      indent detection, indentation-drift check, conflict-hunk parsing
   hack/make-fixture.sh                       builds a local upstream/fork pair to try the plugin end-to-end
 
 workflows/                                   every *.yaml here is loaded at startup (the directory is the source of truth)

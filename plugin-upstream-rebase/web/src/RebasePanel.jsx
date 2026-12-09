@@ -43,6 +43,7 @@ import { GitInstanceConfigForm, GitInstanceSummary } from "@pluginkit/GitInstanc
 import { PatchQueueEditor } from "@pluginkit/PatchQueueEditor.jsx";
 import { CommandHistory } from "@pluginkit/CommandHistory.jsx";
 import { CodeEditor } from "./CodeEditor.jsx";
+import { describeIndent, detectIndent, fixIndentDrift, indentDrift, indentVariants, isGo } from "./whitespace.js";
 
 export default function RebasePanel(props) {
   const mode = props.mode;
@@ -157,7 +158,9 @@ function Counts({ counts, total }) {
 }
 
 // CommitTable: every commit the rebase had to consider, in pick order.
-function CommitTable({ commits, upstreamURL, highlight }) {
+// onEditResolution, when given, adds an "edit answer" link to rows a
+// saved resolution answered.
+function CommitTable({ commits, upstreamURL, highlight, onEditResolution }) {
   const [statusFilter, setStatusFilter] = useState("all");
   const [kindFilter, setKindFilter] = useState("all");
   const [q, setQ] = useState("");
@@ -234,6 +237,12 @@ function CommitTable({ commits, upstreamURL, highlight }) {
                     <td className="pf-v6-c-table__td" style={{ fontSize: 12 }}>
                       {c.resolution_source && <Label isCompact color="teal">{c.resolution_source}</Label>}{" "}
                       {c.note}
+                      {c.resolution_id && onEditResolution && (
+                        <>
+                          {" "}
+                          <Button variant="link" isInline onClick={() => onEditResolution(c)}>edit answer</Button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 );
@@ -257,7 +266,9 @@ function StepRuntimePanel({ pluginApi, slotContext }) {
   const rev = p?.table_rev ?? slotContext?.status;
   const { data, error } = useRun(pluginApi, slotContext, rev);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [editing, setEditing] = useState(null); // commit row whose saved resolution is being revised
   const run = data?.run;
+  const { workflowId, stepId, instanceId } = slotContext ?? {};
   return (
     <Stack hasGutter>
       {p && (
@@ -299,9 +310,29 @@ function StepRuntimePanel({ pluginApi, slotContext }) {
           <Counts counts={p?.counts ?? countBy(data?.commits)} total={p?.total ?? data?.commits?.length} />
         </StackItem>
       )}
+      {editing && (
+        <StackItem>
+          <Card isCompact>
+            <CardTitle>Revise the answer used for #{editing.ordinal} {editing.subject}</CardTitle>
+            <CardBody>
+              <ResolutionReviser
+                pluginApi={pluginApi}
+                opts={{ instanceId, workflowId, stepId }}
+                resolutionId={editing.resolution_id}
+                onClose={() => setEditing(null)}
+              />
+            </CardBody>
+          </Card>
+        </StackItem>
+      )}
       {data?.commits?.length > 0 && (
         <StackItem>
-          <CommitTable commits={data.commits} upstreamURL={run?.upstream_url} highlight={p?.current?.ordinal} />
+          <CommitTable
+            commits={data.commits}
+            upstreamURL={run?.upstream_url}
+            highlight={p?.current?.ordinal}
+            onEditResolution={workflowId && stepId ? setEditing : undefined}
+          />
         </StackItem>
       )}
       {run?.range_diff && (
@@ -567,30 +598,36 @@ function DecisionForm({ pluginApi, slotContext, pending, busy, who, onDone }) {
 // override - as opposed to a save that was simply wrong.
 class NeedsConfirmation extends Error {}
 
+const hasMarkers = (s) => /^<{7}( |$)/m.test(s) && /^>{7}( |$)/m.test(s);
+
+// choicesFor builds the editor's starting state for each file: the saved
+// answer where there is one, else rerere's suggestion, else the markers.
+function choicesFor(files, savedFiles) {
+  const init = {};
+  files.forEach((f) => {
+    const fr = savedFiles?.[f.path];
+    if (fr?.content != null) init[f.path] = { mode: "edit", content: fr.content };
+    else if (fr?.deleted) init[f.path] = { mode: "delete", content: "" };
+    else if (fr?.take) init[f.path] = { mode: fr.take, content: f.merged ?? "" };
+    else if (f.binary) init[f.path] = { mode: "ours", content: "" };
+    else init[f.path] = { mode: "edit", content: f.suggestion ?? f.merged ?? "" };
+  });
+  return init;
+}
+
+// ConflictForm answers the conflict a suspended rebase is waiting on.
 function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone }) {
   const { workflowId, stepId, instanceId, runId } = slotContext ?? {};
+  const opts = { instanceId, workflowId, stepId, runId };
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
-  const [choices, setChoices] = useState({}); // path → { mode: edit|ours|theirs|delete, content }
-  const [skip, setSkip] = useState(false);
-  const [reason, setReason] = useState("");
-  const [drops, setDrops] = useState(null); // upstream-only lines this answer would remove
-  const [allowDrops, setAllowDrops] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const res = await pluginApi.execute("conflict_get", { conflict_id: conflictId }, { instanceId, workflowId, stepId, runId });
-        if (cancelled) return;
-        setData(res);
-        const init = {};
-        (res.conflict?.files ?? []).forEach((f) => {
-          init[f.path] = f.binary
-            ? { mode: "ours", content: "" }
-            : { mode: "edit", content: f.suggestion ?? f.merged ?? "" };
-        });
-        setChoices(init);
+        const res = await pluginApi.execute("conflict_get", { conflict_id: conflictId }, opts);
+        if (!cancelled) setData(res);
       } catch (e) {
         if (!cancelled) setError(String(e));
       }
@@ -605,16 +642,214 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
 
   const c = data.conflict;
   const files = c.files ?? [];
+  // An answer already saved for this exact conflict (a save whose
+  // continue didn't go through) is where the human left off.
+  const saved = data.saved;
+  const initial = {
+    choices: choicesFor(files, saved?.kind === "files" ? saved.files : null),
+    skip: saved?.kind === "skip",
+    reason: saved?.reason ?? "",
+  };
+
+  return (
+    <ResolutionEditor
+      key={conflictId}
+      pluginApi={pluginApi}
+      opts={opts}
+      files={files}
+      initial={initial}
+      hints={data.hints ?? []}
+      busy={busy}
+      saveLabel="Save resolution and continue"
+      send={(body) => pluginApi.execute("resolution_save", { ...body, conflict_id: conflictId, resolved_by: who }, opts)}
+      onSubmit={onDone}
+      intro={
+        <Content component="p">
+          Commit <strong>#{c.ordinal}</strong> <code>{short(c.orig_sha)}</code> - {c.subject} - conflicts with the new
+          upstream base. <em>Ours</em> is the new upstream side (plus commits already re-applied); <em>theirs</em> is the
+          fork commit being picked. The answer is saved and re-applied automatically whenever this exact conflict recurs;
+          you can revise it later from the commit table or the step&apos;s Memory tab.
+        </Content>
+      }
+    />
+  );
+}
+
+// ResolutionReviser edits a saved resolution in place, against the
+// conflict it answered. The revised answer is used the next time the
+// conflict comes up - typically by rerunning the workflow from this step.
+function ResolutionReviser({ pluginApi, opts, resolutionId, onClose }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState(null);
+  const [done, setDone] = useState(null);
+  const [name, setName] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await pluginApi.execute("resolution_get", { resolution_id: resolutionId }, opts);
+        if (!cancelled) setData(res);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [resolutionId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const submit = async (save) => {
+    setBusy(true);
+    setSaveError(null);
+    try {
+      const out = await save();
+      setDone(out);
+    } catch (e) {
+      setSaveError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const back = (
+    <Button variant="link" isInline onClick={onClose}>
+      ← Back
+    </Button>
+  );
+  if (error) {
+    return (
+      <Stack hasGutter>
+        <StackItem>{back}</StackItem>
+        <StackItem><Alert variant="danger" isInline title="Could not load the resolution">{error}</Alert></StackItem>
+      </Stack>
+    );
+  }
+  if (!data) return <em>Loading resolution…</em>;
+
+  const res = data.resolution;
+  const conflict = data.conflict;
+  const savedFiles = res.kind === "files" ? res.files ?? {} : {};
+  // Without the stored conflict only the answer itself is known: no
+  // sides to compare with, and every way of answering stays on offer.
+  const files = conflict?.files ?? Object.keys(savedFiles).sort().map((path) => ({ path, sidesUnknown: true }));
+  const initial = { choices: choicesFor(files, savedFiles), skip: res.kind === "skip", reason: res.reason ?? "" };
+  const who = name.trim() ? `human:${name.trim()}` : "human";
+
+  if (done) {
+    return (
+      <Stack hasGutter>
+        <StackItem>
+          <Alert variant="success" isInline title="Resolution revised">
+            The next run that meets this conflict applies the revised answer - rerun the workflow from this step to use
+            it now.
+            {done.rerere_deleted > 0 && (
+              <> {done.rerere_deleted} git rerere entr{done.rerere_deleted === 1 ? "y" : "ies"} recorded from the old answer
+              {done.rerere_deleted === 1 ? " was" : " were"} deleted; the next run records fresh ones.</>
+            )}
+            {done.unchecked === "upstream_drops" && (
+              <> The conflict this answered is no longer stored, so the check for reverted upstream lines could not run.</>
+            )}
+          </Alert>
+        </StackItem>
+        <StackItem>
+          <Button variant="secondary" onClick={onClose}>Done</Button>
+        </StackItem>
+      </Stack>
+    );
+  }
+
+  return (
+    <Stack hasGutter>
+      <StackItem>{back}</StackItem>
+      <StackItem>
+        <Content component="p">
+          Revising the saved answer for <strong>{res.subject || short(res.orig_sha)}</strong> <code>{short(res.orig_sha)}</code>
+          {" "}- by {res.resolved_by}, used {res.use_count}×, last changed {new Date(res.updated_at).toLocaleString()}.
+          It keeps its identity and is applied automatically whenever this exact conflict recurs.
+        </Content>
+      </StackItem>
+      {!conflict && (
+        <StackItem>
+          <Alert variant="warning" isInline title="The conflict this answered is no longer stored">
+            Its run history was wiped, so the base / upstream / fork versions are unavailable and the check for reverted
+            upstream lines can&apos;t run. You can still correct the content.
+          </Alert>
+        </StackItem>
+      )}
+      {saveError && (
+        <StackItem>
+          <Alert variant="danger" isInline title="Could not save">
+            <pre style={{ margin: 0, fontSize: 12, whiteSpace: "pre-wrap" }}>{saveError}</pre>
+          </Alert>
+        </StackItem>
+      )}
+      <StackItem>
+        <FormGroup label="Your name (recorded with the answer)" fieldId="revised-by">
+          <TextInput id="revised-by" value={name} onChange={(_, v) => setName(v)} placeholder="optional" />
+        </FormGroup>
+      </StackItem>
+      <StackItem>
+        <ResolutionEditor
+          key={resolutionId}
+          pluginApi={pluginApi}
+          opts={opts}
+          files={files}
+          initial={initial}
+          hints={[]}
+          busy={busy}
+          saveLabel="Save revised resolution"
+          allowSkipToFiles={!!conflict || Object.keys(savedFiles).length > 0}
+          send={(body) => pluginApi.execute("resolution_revise", { ...body, resolution_id: resolutionId, resolved_by: who }, opts)}
+          onSubmit={submit}
+        />
+      </StackItem>
+    </Stack>
+  );
+}
+
+// goCheck asks the plugin to gofmt one file.
+const goCheck = (pluginApi, opts, content) => pluginApi.execute("go_format", { content }, opts);
+
+// ResolutionEditor is one answer to one conflict: per file, edit the
+// merged result, take a side, or delete it - or skip the commit. `send`
+// delivers the answer body to the plugin; `onSubmit(save)` runs the
+// save inside the caller's own busy / error handling.
+function ResolutionEditor({ pluginApi, opts, files, initial, hints, busy, saveLabel, send, onSubmit, intro, allowSkipToFiles = true }) {
+  const [choices, setChoices] = useState(initial.choices);
+  const [skip, setSkip] = useState(initial.skip);
+  const [reason, setReason] = useState(initial.reason);
+  const [drops, setDrops] = useState(null); // upstream-only lines this answer would remove
+  const [allowDrops, setAllowDrops] = useState(false);
+  const [goErrors, setGoErrors] = useState(null); // Go files that don't parse, found at save time
+  const [allowGoErrors, setAllowGoErrors] = useState(false);
+
   const set = (path, patch) => setChoices((s) => ({ ...s, [path]: { ...s[path], ...patch } }));
-  const hasMarkers = (s) => /^<{7}( |$)/m.test(s) && /^>{7}( |$)/m.test(s);
   const unresolved = files.filter((f) => choices[f.path]?.mode === "edit" && hasMarkers(choices[f.path]?.content ?? ""));
-  const canSave = skip ? reason.trim().length > 0 : unresolved.length === 0;
+  const canSave = skip ? reason.trim().length > 0 : unresolved.length === 0 && (allowSkipToFiles || files.length > 0);
 
   const save = async () => {
-    const body = { conflict_id: conflictId, resolved_by: who, reason };
+    const body = { reason };
     if (skip) {
       body.kind = "skip";
     } else {
+      // A Go file that doesn't parse can't build. Ask before saving one.
+      if (!allowGoErrors) {
+        const bad = [];
+        for (const f of files) {
+          const ch = choices[f.path];
+          if (ch?.mode !== "edit" || !isGo(f.path)) continue;
+          const r = await goCheck(pluginApi, opts, ch.content ?? "");
+          if (r?.errors?.length) bad.push({ path: f.path, errors: r.errors });
+        }
+        if (bad.length > 0) {
+          setGoErrors(bad);
+          throw new NeedsConfirmation("Go files in this answer don't parse - see below.");
+        }
+      }
+      setGoErrors(null);
       body.kind = "files";
       body.files = {};
       files.forEach((f) => {
@@ -625,7 +860,7 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
       });
       if (allowDrops) body.allow_upstream_drops = true;
     }
-    const out = await pluginApi.execute("resolution_save", body, { instanceId, workflowId, stepId, runId });
+    const out = await send(body);
     if (out?.rejected === "upstream_drops") {
       setDrops(out.upstream_drops ?? []);
       throw new NeedsConfirmation("This resolution removes code only the new upstream has - see below.");
@@ -636,21 +871,15 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
 
   return (
     <Stack hasGutter>
-      <StackItem>
-        <Content component="p">
-          Commit <strong>#{c.ordinal}</strong> <code>{short(c.orig_sha)}</code> - {c.subject} - conflicts with the new
-          upstream base. <em>Ours</em> is the new upstream side (plus commits already re-applied); <em>theirs</em> is the
-          fork commit being picked. The answer is saved and re-applied automatically whenever this exact conflict recurs.
-        </Content>
-      </StackItem>
-      {data.hints?.length > 0 && (
+      {intro && <StackItem>{intro}</StackItem>}
+      {hints.length > 0 && (
         <StackItem>
           <Alert
-            variant={data.hints.some((h) => h.stale_paths?.length) ? "warning" : "info"}
+            variant={hints.some((h) => h.stale_paths?.length) ? "warning" : "info"}
             isInline
-            title={`This commit was resolved ${data.hints.length} time(s) before`}
+            title={`This commit was resolved ${hints.length} time(s) before`}
           >
-            {data.hints.some((h) => h.stale_paths?.length)
+            {hints.some((h) => h.stale_paths?.length)
               ? `Upstream has moved since some of those answers were recorded. Those are offered below as a
                  merge onto the current upstream rather than a copy - taking one verbatim would revert
                  whatever upstream changed in the meantime.`
@@ -681,8 +910,29 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
           </Alert>
         </StackItem>
       )}
+      {goErrors?.length > 0 && (
+        <StackItem>
+          <Alert variant="danger" isInline title="Go files in this answer don't parse">
+            {goErrors.map((g) => (
+              <div key={g.path} style={{ marginTop: 4 }}>
+                <code>{g.path}</code>
+                <pre style={{ margin: "4px 0", fontSize: 12, whiteSpace: "pre-wrap" }}>
+                  {g.errors.map((e) => `${e.line}:${e.column}: ${e.message}`).join("\n")}
+                </pre>
+              </div>
+            ))}
+            <Checkbox
+              id="allow-go-errors"
+              isChecked={allowGoErrors}
+              onChange={(_, v) => setAllowGoErrors(v)}
+              label="The file is not meant to parse (e.g. testdata) - save anyway"
+            />
+          </Alert>
+        </StackItem>
+      )}
       <StackItem>
-        <Radio id="mode-files" name="res-mode" label="Resolve the files" isChecked={!skip} onChange={() => setSkip(false)} />
+        <Radio id="mode-files" name="res-mode" label="Resolve the files" isChecked={!skip} onChange={() => setSkip(false)}
+          isDisabled={!allowSkipToFiles} />
         <Radio id="mode-skip" name="res-mode" label="Skip this commit entirely (it's no longer needed on this base)"
           isChecked={skip} onChange={() => setSkip(true)} />
       </StackItem>
@@ -693,8 +943,8 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
               file={f}
               choice={choices[f.path] ?? {}}
               onChange={(patch) => set(f.path, patch)}
-              hints={(data.hints ?? []).map((h) => ({ id: h.resolution_id, at: h.updated_at, file: h.files?.[f.path] })).filter((h) => h.file)}
-              hasMarkers={hasMarkers}
+              hints={hints.map((h) => ({ id: h.resolution_id, at: h.updated_at, file: h.files?.[f.path] })).filter((h) => h.file)}
+              goCheck={(content) => goCheck(pluginApi, opts, content)}
             />
           </StackItem>
         ))}
@@ -709,8 +959,8 @@ function ConflictForm({ pluginApi, slotContext, conflictId, busy, who, onDone })
         )}
         <Form onSubmit={(e) => e.preventDefault()}>
           <ActionGroup>
-            <Button variant="primary" onClick={() => onDone(save)} isDisabled={busy || !canSave} isLoading={busy}>
-              Save resolution and continue
+            <Button variant="primary" onClick={() => onSubmit(save)} isDisabled={busy || !canSave} isLoading={busy}>
+              {saveLabel}
             </Button>
           </ActionGroup>
         </Form>
@@ -734,14 +984,72 @@ function SidePane({ title, value, binary, path }) {
   );
 }
 
-function FileResolver({ file, choice, onChange, hints, hasMarkers }) {
+const INDENT_OPTIONS = [
+  { v: "\t", l: "Tabs" },
+  { v: "  ", l: "2 spaces" },
+  { v: "    ", l: "4 spaces" },
+];
+
+function FileResolver({ file, choice, onChange, hints, goCheck }) {
+  const unknown = !!file.sidesUnknown;
   const modes = [
     ...(file.binary ? [] : [{ v: "edit", l: "Edit the merged result" }]),
-    ...(file.ours != null ? [{ v: "ours", l: "Take upstream (ours)" }] : []),
-    ...(file.theirs != null ? [{ v: "theirs", l: "Take the fork commit (theirs)" }] : []),
+    ...(unknown || file.ours != null ? [{ v: "ours", l: "Take upstream (ours)" }] : []),
+    ...(unknown || file.theirs != null ? [{ v: "theirs", l: "Take the fork commit (theirs)" }] : []),
     { v: "delete", l: "Delete the file" },
   ];
-  const markers = choice.mode === "edit" && hasMarkers(choice.content ?? "");
+  const content = choice.content ?? "";
+  const markers = choice.mode === "edit" && hasMarkers(content);
+  const goFile = isGo(file.path);
+
+  const [indent, setIndent] = useState(() => detectIndent(file.path, file.ours ?? file.theirs ?? file.base ?? content));
+  const [showWs, setShowWs] = useState(true);
+  const [compare, setCompare] = useState("none");
+  const [goState, setGoState] = useState(null); // { errors, changed, formatted } from the last gofmt check
+  const [note, setNote] = useState(null);
+
+  const variants = useMemo(() => indentVariants(file.ours, file.theirs, file.base), [file]);
+  const drift = useMemo(() => (goFile || unknown ? [] : indentDrift(content, variants)), [goFile, unknown, content, variants]);
+  const fixable = drift.filter((d) => d.options.length === 1).length;
+
+  // Lint: Go files get gofmt's verdict (parse errors, and lines gofmt
+  // would change); anything else gets the indentation drift check.
+  const lint = async (view) => {
+    const text = view.state.doc.toString();
+    if (!goFile) return driftDiagnostics(view, indentDrift(text, variants));
+    let r;
+    try {
+      r = await goCheck(text);
+    } catch {
+      return [];
+    }
+    if (view.state.doc.toString() !== text) return []; // stale; the next run covers it
+    setGoState({ errors: r.errors ?? [], changed: !!r.changed, formatted: r.formatted ?? null });
+    return goDiagnostics(view, text, r);
+  };
+
+  const compareText = { ours: file.ours, theirs: file.theirs, base: file.base }[compare] ?? null;
+
+  const format = async () => {
+    try {
+      const r = await goCheck(content);
+      if (r.errors?.length) {
+        setNote(`gofmt can't format this file: ${r.errors[0].line}:${r.errors[0].column}: ${r.errors[0].message}`);
+        return;
+      }
+      setNote(r.changed ? "Formatted with gofmt." : "Already gofmt-formatted.");
+      if (r.changed) onChange({ content: r.formatted });
+    } catch (e) {
+      setNote(String(e));
+    }
+  };
+
+  const fixIndent = () => {
+    const r = fixIndentDrift(content, variants);
+    setNote(`Re-indented ${r.fixed} line(s) to match the conflict's sides.`);
+    onChange({ content: r.text });
+  };
+
   return (
     <Card isCompact>
       <CardTitle>
@@ -749,6 +1057,15 @@ function FileResolver({ file, choice, onChange, hints, hasMarkers }) {
           <SplitItem isFilled><code>{file.path}</code></SplitItem>
           {file.suggestion != null && <SplitItem><Label isCompact color="teal">rerere suggestion pre-filled</Label></SplitItem>}
           {markers && <SplitItem><Label isCompact color="red">markers</Label></SplitItem>}
+          {choice.mode === "edit" && goFile && goState?.errors.length > 0 && (
+            <SplitItem><Label isCompact color="red">{goState.errors.length} Go syntax error(s)</Label></SplitItem>
+          )}
+          {choice.mode === "edit" && goFile && goState && !goState.errors.length && goState.changed && (
+            <SplitItem><Label isCompact color="orange">not gofmt-formatted</Label></SplitItem>
+          )}
+          {choice.mode === "edit" && drift.length > 0 && (
+            <SplitItem><Label isCompact color="orange">{drift.length} indentation warning(s)</Label></SplitItem>
+          )}
         </Split>
       </CardTitle>
       <CardBody>
@@ -770,11 +1087,47 @@ function FileResolver({ file, choice, onChange, hints, hasMarkers }) {
           </StackItem>
           {choice.mode === "edit" && (
             <StackItem>
+              <Split hasGutter style={{ marginBottom: 6, flexWrap: "wrap", alignItems: "center", fontSize: 12 }}>
+                <SplitItem>
+                  <Checkbox id={`${file.path}-ws`} label="Show whitespace" isChecked={showWs} onChange={(_, v) => setShowWs(v)} />
+                </SplitItem>
+                <SplitItem>
+                  <FormSelect value={indent} onChange={(_, v) => setIndent(v)} aria-label="Indent with"
+                    style={{ width: 130 }} isDisabled={goFile}>
+                    {INDENT_OPTIONS.map((o) => <FormSelectOption key={o.l} value={o.v} label={`Indent: ${o.l}`} />)}
+                  </FormSelect>
+                </SplitItem>
+                {!unknown && (
+                  <SplitItem>
+                    <FormSelect value={compare} onChange={(_, v) => setCompare(v)} aria-label="Show changes against" style={{ width: 220 }}>
+                      <FormSelectOption value="none" label="No diff" />
+                      {file.ours != null && <FormSelectOption value="ours" label="Diff against upstream (ours)" />}
+                      {file.theirs != null && <FormSelectOption value="theirs" label="Diff against fork commit (theirs)" />}
+                      {file.base != null && <FormSelectOption value="base" label="Diff against base" />}
+                    </FormSelect>
+                  </SplitItem>
+                )}
+                {goFile && (
+                  <SplitItem>
+                    <Button variant="secondary" size="sm" onClick={format}>Format (gofmt)</Button>
+                  </SplitItem>
+                )}
+                {!goFile && fixable > 0 && (
+                  <SplitItem>
+                    <Button variant="secondary" size="sm" onClick={fixIndent}>Fix indentation ({fixable})</Button>
+                  </SplitItem>
+                )}
+                {note && <SplitItem style={{ color: "#6a6e73" }}>{note}</SplitItem>}
+              </Split>
               <CodeEditor
-                value={choice.content ?? ""}
+                value={content}
                 path={file.path}
                 onChange={(v) => onChange({ content: v })}
                 height={460}
+                indent={indent}
+                showWhitespace={showWs}
+                compareTo={compareText}
+                lint={lint}
               />
               <Split hasGutter style={{ marginTop: 6, flexWrap: "wrap" }}>
                 {file.merged != null && (
@@ -823,19 +1176,91 @@ function FileResolver({ file, choice, onChange, hints, hasMarkers }) {
               </Split>
             </StackItem>
           )}
-          <StackItem>
-            <ExpandableSection toggleText="Base / upstream / fork versions">
-              <div style={{ display: "flex", gap: 8 }}>
-                <SidePane title="Base (common ancestor)" value={file.base} binary={file.binary} path={file.path} />
-                <SidePane title="Upstream (ours)" value={file.ours} binary={file.binary} path={file.path} />
-                <SidePane title="Fork commit (theirs)" value={file.theirs} binary={file.binary} path={file.path} />
-              </div>
-            </ExpandableSection>
-          </StackItem>
+          {!unknown && (
+            <StackItem>
+              <ExpandableSection toggleText="Base / upstream / fork versions">
+                <div style={{ display: "flex", gap: 8 }}>
+                  <SidePane title="Base (common ancestor)" value={file.base} binary={file.binary} path={file.path} />
+                  <SidePane title="Upstream (ours)" value={file.ours} binary={file.binary} path={file.path} />
+                  <SidePane title="Fork commit (theirs)" value={file.theirs} binary={file.binary} path={file.path} />
+                </div>
+              </ExpandableSection>
+            </StackItem>
+          )}
         </Stack>
       </CardBody>
     </Card>
   );
+}
+
+// ── editor diagnostics ────────────────────────────────────────────────────────
+
+function lineRange(doc, n) {
+  const line = doc.line(Math.min(Math.max(n, 1), doc.lines));
+  return line;
+}
+
+function setLeading(view, from, ws) {
+  const line = view.state.doc.lineAt(from);
+  const cur = /^[ \t]*/.exec(line.text)[0];
+  view.dispatch({ changes: { from: line.from, to: line.from + cur.length, insert: ws } });
+}
+
+function driftDiagnostics(view, drift) {
+  const doc = view.state.doc;
+  return drift.map((d) => {
+    const line = lineRange(doc, d.line);
+    return {
+      from: line.from,
+      to: line.from + Math.max(d.lead.length, 1),
+      severity: "warning",
+      message: d.message,
+      actions: d.options.slice(0, 3).map((ws) => ({
+        name: `Use ${describeIndent(ws)}`,
+        apply: (v, from) => setLeading(v, from, ws),
+      })),
+    };
+  });
+}
+
+function goDiagnostics(view, text, r) {
+  const doc = view.state.doc;
+  if (r.errors?.length) {
+    return r.errors.map((e) => {
+      const line = lineRange(doc, e.line);
+      const from = Math.min(line.from + Math.max(e.column - 1, 0), line.to);
+      return { from, to: Math.max(from, line.to), severity: "error", message: e.message, source: "gofmt" };
+    });
+  }
+  if (!r.changed || r.formatted == null) return [];
+  const formatAll = { name: "Format file", apply: (v) => v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: r.formatted } }) };
+  const have = text.split("\n");
+  const want = r.formatted.split("\n");
+  if (have.length !== want.length) {
+    // gofmt adds or removes lines: point at the first difference.
+    let i = 0;
+    while (i < have.length && have[i] === want[i]) i++;
+    const line = lineRange(doc, i + 1);
+    return [{ from: line.from, to: line.to, severity: "info", message: "gofmt would change the file from here on.", source: "gofmt", actions: [formatAll] }];
+  }
+  const out = [];
+  for (let i = 0; i < have.length; i++) {
+    if (have[i] === want[i]) continue;
+    const line = lineRange(doc, i + 1);
+    const fixed = want[i];
+    out.push({
+      from: line.from,
+      to: line.to,
+      severity: "info",
+      message: `gofmt formats this line as: ${JSON.stringify(fixed)}`,
+      source: "gofmt",
+      actions: [
+        { name: "Format line", apply: (v, from) => { const l = v.state.doc.lineAt(from); v.dispatch({ changes: { from: l.from, to: l.to, insert: fixed } }); } },
+        formatAll,
+      ],
+    });
+  }
+  return out;
 }
 
 // ── workflow-step-config ──────────────────────────────────────────────────────
@@ -885,6 +1310,7 @@ function MemoryPanel({ pluginApi, slotContext }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [done, setDone] = useState(null);
+  const [editing, setEditing] = useState(null); // resolution_id being revised
 
   const reload = async () => {
     try {
@@ -945,6 +1371,20 @@ function MemoryPanel({ pluginApi, slotContext }) {
     setter(next);
   };
 
+  if (editing) {
+    return (
+      <ResolutionReviser
+        pluginApi={pluginApi}
+        opts={opts}
+        resolutionId={editing}
+        onClose={() => {
+          setEditing(null);
+          reload();
+        }}
+      />
+    );
+  }
+
   return (
     <Stack hasGutter>
       {error && <StackItem><Alert variant="danger" isInline title="Error">{error}</Alert></StackItem>}
@@ -958,7 +1398,7 @@ function MemoryPanel({ pluginApi, slotContext }) {
       <StackItem>
         <Content component="small">
           What this step remembers between runs. Saved resolutions are re-applied whenever the exact same conflict
-          recurs; decisions answer carry/drop questions; the rerere cache feeds suggestions (or auto-resolution with{" "}
+          recurs (<em>Edit</em> corrects one in place - rerun from this step to use the correction); decisions answer carry/drop questions; the rerere cache feeds suggestions (or auto-resolution with{" "}
           <code>rerere: auto</code>). Deleting a resolution also deletes the rerere entries it produced.
         </Content>
       </StackItem>
@@ -976,7 +1416,18 @@ function MemoryPanel({ pluginApi, slotContext }) {
             return (
               <>
                 <Label isCompact color={r.kind === "skip" ? "orange" : "teal"}>{r.kind}</Label>{" "}
-                {r.subject}
+                {r.subject}{" "}
+                <Button
+                  variant="link"
+                  isInline
+                  onClick={(e) => {
+                    e.preventDefault(); // inside the checkbox label: don't toggle it
+                    e.stopPropagation();
+                    setEditing(r.resolution_id);
+                  }}
+                >
+                  Edit
+                </Button>
                 <div style={{ fontSize: 11, color: "#6a6e73" }}>
                   {Object.keys(r.files ?? {}).join(", ") || r.reason} · by {r.resolved_by} · used {r.use_count}× ·{" "}
                   {linked} rerere entr{linked === 1 ? "y" : "ies"} · {new Date(r.updated_at).toLocaleString()}

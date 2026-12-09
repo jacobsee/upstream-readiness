@@ -313,7 +313,8 @@ pluginkit pieces below:
 (cd pluginkit && go test ./shellcmds/)
 (cd plugin-upstream-rebase && go test ./internal/gitrebase/)
 # Full rebase action (suspend → decide → conflict → resolve → resume →
-# push → reuse → next-release rebase) and the working-copy lifecycle
+# push → reuse → revise the saved answer → rerun applies it →
+# next-release rebase) and the working-copy lifecycle
 # (ReleaseStep, early-failure cleanup, startup sweep) against the
 # plugin's real Postgres; skipped if it isn't reachable:
 docker compose up -d rebase-postgres
@@ -406,7 +407,12 @@ resolution - a hint, a "same subject" lookup, an AI resolver - it must
 either verify the upstream side matches or port the answer with
 `gitrebase.MergeThreeWay` rather than copying it. `FindUpstreamDrops`
 in `resolution_save` is the backstop for all of them; don't route around
-it.
+it. Every action that writes an answer (`resolution_save`,
+`resolution_revise`, and any you add) validates it through
+`checkAnswer` against the conflict it answers. An action that changes
+an answer must also delete the rerere entries linked to the old one
+(`Store.ReviseResolution` does both in one transaction), or rerere
+keeps suggesting what was just corrected.
 
 ## When you're stuck
 

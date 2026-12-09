@@ -547,6 +547,44 @@ func (s *Store) FindResolution(ctx context.Context, workflowID, stepID, fingerpr
 		workflowID, stepID, fingerprint))
 }
 
+// GetResolution returns one of a step's resolutions by id, or nil.
+func (s *Store) GetResolution(ctx context.Context, workflowID, stepID, id string) (*Resolution, error) {
+	return scanResolution(s.pool.QueryRow(ctx, `SELECT `+resCols+` FROM resolutions WHERE workflow_id=$1 AND step_id=$2 AND resolution_id=$3`,
+		workflowID, stepID, id))
+}
+
+// ReviseResolution replaces the answer of an existing resolution (kind,
+// files, reason, resolved_by), keeping its identity, fingerprint, and
+// history. The rerere entries it produced recorded the old answer, so
+// they are deleted in the same transaction: left in place they would
+// keep suggesting it. The next run that meets the conflict applies the
+// revised answer and records fresh ones. Returns the stored row and the
+// number of rerere entries deleted; nil when the id is unknown.
+func (s *Store) ReviseResolution(ctx context.Context, r Resolution) (*Resolution, int64, error) {
+	if len(r.Files) == 0 {
+		r.Files = json.RawMessage(`{}`)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	saved, err := scanResolution(tx.QueryRow(ctx, `
+		UPDATE resolutions SET kind=$4, files=$5, reason=$6, resolved_by=$7, updated_at=now()
+		 WHERE workflow_id=$1 AND step_id=$2 AND resolution_id=$3
+		RETURNING `+resCols,
+		r.WorkflowID, r.StepID, r.ResolutionID, r.Kind, []byte(r.Files), r.Reason, r.ResolvedBy))
+	if err != nil || saved == nil {
+		return nil, 0, err
+	}
+	rr, err := tx.Exec(ctx, `DELETE FROM rerere_entries WHERE workflow_id=$1 AND step_id=$2 AND resolution_id=$3`,
+		r.WorkflowID, r.StepID, r.ResolutionID)
+	if err != nil {
+		return nil, 0, err
+	}
+	return saved, rr.RowsAffected(), tx.Commit(ctx)
+}
+
 // TouchResolution records a reuse.
 func (s *Store) TouchResolution(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE resolutions SET use_count = use_count + 1, last_used_at = now() WHERE resolution_id=$1`, id)

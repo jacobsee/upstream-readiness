@@ -294,57 +294,15 @@ func (s *Rebaser) handleResolutionSave(ctx context.Context, req *pluginpb.Execut
 	if err := json.Unmarshal(c.Files, &conflictFiles); err != nil {
 		return fmt.Errorf("decode conflict files: %w", err)
 	}
-	switch body.Kind {
-	case "skip":
-		if strings.TrimSpace(body.Reason) == "" {
-			return errors.New("a reason is required to skip a commit")
-		}
+	if body.Kind == "skip" {
 		body.Files = nil
-	case "files":
-		var missing []string
-		for _, f := range conflictFiles {
-			fr, ok := body.Files[f.Path]
-			if !ok {
-				missing = append(missing, f.Path)
-				continue
-			}
-			if fr.Content == nil && !fr.Deleted && fr.Take != "ours" && fr.Take != "theirs" {
-				return fmt.Errorf("resolution for %s must set content, deleted, or take=ours|theirs", f.Path)
-			}
-			if f.Binary && fr.Content != nil {
-				return fmt.Errorf("%s is binary: choose ours, theirs, or delete", f.Path)
-			}
-			if fr.Content != nil && conflictStart.MatchString(*fr.Content) && conflictEnd.MatchString(*fr.Content) {
-				return fmt.Errorf("%s still contains conflict markers", f.Path)
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("resolution must cover every conflicted path; missing: %s", strings.Join(missing, ", "))
-		}
-		// A resolution that removes lines only the upstream side had is
-		// not resolving a conflict, it is reverting upstream - the
-		// signature of an answer written against an older base. Refuse
-		// it unless the human says it is intended.
-		if !body.AllowUpstreamDrops {
-			var drops []gitrebase.UpstreamDrop
-			for _, f := range conflictFiles {
-				fr := body.Files[f.Path]
-				if fr.Content == nil {
-					continue // take=ours|theirs and delete are explicit choices
-				}
-				if d := gitrebase.FindUpstreamDrops(f, *fr.Content); d != nil {
-					drops = append(drops, *d)
-				}
-			}
-			if len(drops) > 0 {
-				return execstream.SendFinalJSON(stream, map[string]any{
-					"rejected":       "upstream_drops",
-					"upstream_drops": drops,
-				})
-			}
-		}
-	default:
-		return errors.New(`kind must be "files" or "skip"`)
+	}
+	drops, err := checkAnswer(body.Kind, body.Files, body.Reason, conflictPaths(conflictFiles), conflictFiles, body.AllowUpstreamDrops)
+	if err != nil {
+		return err
+	}
+	if len(drops) > 0 {
+		return sendDropsRejection(stream, drops)
 	}
 	files, err := json.Marshal(body.Files)
 	if err != nil {
@@ -361,6 +319,207 @@ func (s *Rebaser) handleResolutionSave(ctx context.Context, req *pluginpb.Execut
 		return err
 	}
 	return execstream.SendFinalJSON(stream, map[string]any{"resolution": saved})
+}
+
+func conflictPaths(files []gitrebase.ConflictFile) []string {
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.Path
+	}
+	return paths
+}
+
+// checkAnswer validates an answer to a conflict. kind "skip" needs a
+// reason; kind "files" must cover every path in paths, with no markers
+// left in. sides, when the conflict is known, adds the checks that need
+// its content: no text content for a binary file, and no silent revert
+// of upstream-only lines unless allowDrops. Drops are returned rather
+// than failed so the caller can ask the human to confirm them.
+func checkAnswer(kind string, files map[string]gitrebase.FileResolution, reason string, paths []string,
+	sides []gitrebase.ConflictFile, allowDrops bool) ([]gitrebase.UpstreamDrop, error) {
+	switch kind {
+	case "skip":
+		if strings.TrimSpace(reason) == "" {
+			return nil, errors.New("a reason is required to skip a commit")
+		}
+		return nil, nil
+	case "files":
+	default:
+		return nil, errors.New(`kind must be "files" or "skip"`)
+	}
+	var missing []string
+	for _, p := range paths {
+		fr, ok := files[p]
+		if !ok {
+			missing = append(missing, p)
+			continue
+		}
+		if fr.Content == nil && !fr.Deleted && fr.Take != "ours" && fr.Take != "theirs" {
+			return nil, fmt.Errorf("resolution for %s must set content, deleted, or take=ours|theirs", p)
+		}
+		if fr.Content != nil && conflictStart.MatchString(*fr.Content) && conflictEnd.MatchString(*fr.Content) {
+			return nil, fmt.Errorf("%s still contains conflict markers", p)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("resolution must cover every conflicted path; missing: %s", strings.Join(missing, ", "))
+	}
+	for _, f := range sides {
+		if f.Binary && files[f.Path].Content != nil {
+			return nil, fmt.Errorf("%s is binary: choose ours, theirs, or delete", f.Path)
+		}
+	}
+	// A resolution that removes lines only the upstream side had is not
+	// resolving a conflict, it is reverting upstream - the signature of
+	// an answer written against an older base. Refuse it unless the
+	// human says it is intended.
+	if allowDrops {
+		return nil, nil
+	}
+	var drops []gitrebase.UpstreamDrop
+	for _, f := range sides {
+		fr := files[f.Path]
+		if fr.Content == nil {
+			continue // take=ours|theirs and delete are explicit choices
+		}
+		if d := gitrebase.FindUpstreamDrops(f, *fr.Content); d != nil {
+			drops = append(drops, *d)
+		}
+	}
+	return drops, nil
+}
+
+func sendDropsRejection(stream pluginpb.Plugin_ExecuteServer, drops []gitrebase.UpstreamDrop) error {
+	return execstream.SendFinalJSON(stream, map[string]any{
+		"rejected":       "upstream_drops",
+		"upstream_drops": drops,
+	})
+}
+
+// resolution_get: one saved resolution with the conflict it answered
+// (the most recent capture of its fingerprint), so the answer can be
+// edited against every side of every file. conflict is null once run
+// history holding it has been wiped.
+func (s *Rebaser) handleResolutionGet(ctx context.Context, req *pluginpb.ExecuteRequest, stream pluginpb.Plugin_ExecuteServer) error {
+	wf, st, err := s.requireStep(req)
+	if err != nil {
+		return err
+	}
+	var body struct {
+		ResolutionID string `json:"resolution_id"`
+	}
+	if err := decodePayload(req, &body); err != nil {
+		return err
+	}
+	res, err := s.Store.GetResolution(ctx, wf, st, body.ResolutionID)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return fmt.Errorf("unknown resolution %q", body.ResolutionID)
+	}
+	c, err := s.Store.ConflictByFingerprint(ctx, wf, st, res.Fingerprint)
+	if err != nil {
+		return err
+	}
+	return execstream.SendFinalJSON(stream, map[string]any{"resolution": res, "conflict": c})
+}
+
+// resolution_revise: replace the answer of a saved resolution in place.
+// The same checks as resolution_save apply, against the conflict it
+// answered. When that conflict is no longer stored, the answer must
+// still cover the paths it covered before, and the upstream-drop check
+// cannot run (the response says so in "unchecked").
+func (s *Rebaser) handleResolutionRevise(ctx context.Context, req *pluginpb.ExecuteRequest, stream pluginpb.Plugin_ExecuteServer) error {
+	wf, st, err := s.requireStep(req)
+	if err != nil {
+		return err
+	}
+	var body struct {
+		ResolutionID       string                              `json:"resolution_id"`
+		Kind               string                              `json:"kind"`
+		Files              map[string]gitrebase.FileResolution `json:"files"`
+		Reason             string                              `json:"reason"`
+		ResolvedBy         string                              `json:"resolved_by"`
+		AllowUpstreamDrops bool                                `json:"allow_upstream_drops"`
+	}
+	if err := decodePayload(req, &body); err != nil {
+		return err
+	}
+	res, err := s.Store.GetResolution(ctx, wf, st, body.ResolutionID)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return fmt.Errorf("unknown resolution %q", body.ResolutionID)
+	}
+	c, err := s.Store.ConflictByFingerprint(ctx, wf, st, res.Fingerprint)
+	if err != nil {
+		return err
+	}
+	var sides []gitrebase.ConflictFile
+	var paths []string
+	if c != nil {
+		if err := json.Unmarshal(c.Files, &sides); err != nil {
+			return fmt.Errorf("decode conflict files: %w", err)
+		}
+		paths = conflictPaths(sides)
+	} else if body.Kind == "files" {
+		var old map[string]gitrebase.FileResolution
+		if err := json.Unmarshal(res.Files, &old); err != nil {
+			return fmt.Errorf("decode resolution files: %w", err)
+		}
+		if len(old) == 0 {
+			return errors.New("the conflict this resolution answered is no longer stored, so its paths are unknown; it can only stay a skip")
+		}
+		for p := range old {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+	}
+	if body.Kind == "skip" {
+		body.Files = nil
+	}
+	drops, err := checkAnswer(body.Kind, body.Files, body.Reason, paths, sides, body.AllowUpstreamDrops)
+	if err != nil {
+		return err
+	}
+	if len(drops) > 0 {
+		return sendDropsRejection(stream, drops)
+	}
+	files, err := json.Marshal(body.Files)
+	if err != nil {
+		return err
+	}
+	if body.ResolvedBy == "" {
+		body.ResolvedBy = "human"
+	}
+	res.Kind, res.Files, res.Reason, res.ResolvedBy = body.Kind, files, body.Reason, body.ResolvedBy
+	saved, rr, err := s.Store.ReviseResolution(ctx, *res)
+	if err != nil {
+		return err
+	}
+	if saved == nil {
+		return fmt.Errorf("resolution %q was deleted while being edited", body.ResolutionID)
+	}
+	out := map[string]any{"resolution": saved, "rerere_deleted": rr}
+	if c == nil && body.Kind == "files" {
+		out["unchecked"] = "upstream_drops"
+	}
+	return execstream.SendFinalJSON(stream, out)
+}
+
+// go_format: gofmt a Go source file for the editor. Returns the
+// formatted text, or the parse errors (1-based line / column) that stop
+// it from being formatted. Pure computation: nothing is run or stored.
+func (s *Rebaser) handleGoFormat(_ context.Context, req *pluginpb.ExecuteRequest, stream pluginpb.Plugin_ExecuteServer) error {
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := decodePayload(req, &body); err != nil {
+		return err
+	}
+	return execstream.SendFinalJSON(stream, gitrebase.GoFormat(body.Content))
 }
 
 // decisions_save: answers for rows awaiting a decision.

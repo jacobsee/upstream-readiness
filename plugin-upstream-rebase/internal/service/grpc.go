@@ -72,6 +72,9 @@ func (s *Rebaser) Describe(_ context.Context, _ *pluginpb.DescribeRequest) (*plu
 		{Name: "conflict_get", Description: "A captured conflict with every side of every file, plus hints."},
 		{Name: "resolution_save", Description: "Save a resolution for a conflict (reused for identical conflicts in later runs)."},
 		{Name: "decisions_save", Description: "Save decisions for commits that need a human (unclassified, malformed, evil merges, empty carries)."},
+		{Name: "resolution_get", Description: "A saved resolution with the conflict it answered, for editing."},
+		{Name: "resolution_revise", Description: "Replace a saved resolution's answer in place (same checks as resolution_save); drops its stale rerere entries."},
+		{Name: "go_format", Description: "gofmt a Go file for the conflict editor: the formatted text, or its parse errors."},
 		{Name: "resolutions_list", Description: "List a step's saved resolutions."},
 		{Name: "resolutions_delete", Description: "Delete a saved resolution and the rerere entries it produced."},
 		{Name: "decisions_list", Description: "List a step's saved decisions."},
@@ -109,6 +112,12 @@ func (s *Rebaser) Execute(req *pluginpb.ExecuteRequest, stream pluginpb.Plugin_E
 		return s.handleConflictGet(ctx, req, stream)
 	case "resolution_save":
 		return s.handleResolutionSave(ctx, req, stream)
+	case "resolution_get":
+		return s.handleResolutionGet(ctx, req, stream)
+	case "resolution_revise":
+		return s.handleResolutionRevise(ctx, req, stream)
+	case "go_format":
+		return s.handleGoFormat(ctx, req, stream)
 	case "decisions_save":
 		return s.handleDecisionsSave(ctx, req, stream)
 	case "resolutions_list":

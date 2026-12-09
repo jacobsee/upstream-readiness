@@ -390,6 +390,61 @@ func TestRebaseEndToEnd(t *testing.T) {
 		t.Errorf("run 2 resolution source = %q, want reused", src)
 	}
 
+	// ── Revise the saved answer in place (a typo found after the fact):
+	//    same checks as resolution_save, stale rerere entries dropped,
+	//    and the next run applies the revised answer.
+	resID := e.table(run2)["UPSTREAM: <carry>: fork changes line2"].ResolutionID
+	var rg struct {
+		Resolution store.Resolution `json:"resolution"`
+		Conflict   *store.Conflict  `json:"conflict"`
+	}
+	_ = json.Unmarshal(e.exec(run2, "resolution_get", []byte(fmt.Sprintf(`{"resolution_id":%q}`, resID)), nil, nil).terminal().GetFinal().GetResult(), &rg)
+	if rg.Resolution.ResolutionID != resID || rg.Conflict == nil || rg.Conflict.Fingerprint != rg.Resolution.Fingerprint {
+		t.Fatalf("resolution_get = %+v", rg)
+	}
+	revise := func(content string, allowDrops bool) []byte {
+		b, _ := json.Marshal(map[string]any{"resolution_id": resID, "kind": "files", "allow_upstream_drops": allowDrops,
+			"files": map[string]any{"a.txt": map[string]string{"content": content}}})
+		return b
+	}
+	fs = &fakeStream{ctx: ctx}
+	if err := e.svc.Execute(&pluginpb.ExecuteRequest{Action: "resolution_revise", Payload: revise(*files[0].Merged, false),
+		WorkflowId: e.workflowID, StepId: "rebase"}, fs); err == nil {
+		t.Fatal("revision with conflict markers was accepted")
+	}
+	rej.Rejected = ""
+	_ = json.Unmarshal(e.exec(run2, "resolution_revise", revise("line1\nFORK CHANGED\nline3\n", false), nil, nil).terminal().GetFinal().GetResult(), &rej)
+	if rej.Rejected != "upstream_drops" {
+		t.Fatalf("reverting revision was not refused: %+v", rej)
+	}
+	revised := "line1\nUPSTREAM CHANGED\nFORK CHANGED, REVISED\nline3\n"
+	var rv struct {
+		Resolution    store.Resolution `json:"resolution"`
+		RerereDeleted int64            `json:"rerere_deleted"`
+	}
+	_ = json.Unmarshal(e.exec(run2, "resolution_revise", revise(revised, false), nil, nil).terminal().GetFinal().GetResult(), &rv)
+	if rv.Resolution.ResolutionID != resID || rv.RerereDeleted < 1 {
+		t.Fatalf("revise = %+v", rv)
+	}
+	if left, _ := e.svc.Store.ListRerereMeta(ctx, e.workflowID, "rebase"); func() bool {
+		for _, en := range left {
+			if en.ResolutionID == resID {
+				return true
+			}
+		}
+		return false
+	}() {
+		t.Error("rerere entries recorded from the old answer survived the revision")
+	}
+	run2b := e.workflowID + "-run2b"
+	finalOutputs(t, e.exec(run2b, "rebase", nil, nil, params))
+	if content := e.git(e.push, "show", "rebase/v1-1:a.txt"); content+"\n" != revised {
+		t.Errorf("after revision a.txt = %q, want %q", content, revised)
+	}
+	if row := e.table(run2b)["UPSTREAM: <carry>: fork changes line2"]; row.ResolutionID != resID || row.ResolutionSource != "reused" {
+		t.Errorf("run 2b row = %+v", row)
+	}
+
 	// ── Next release: rebase the pushed result onto v1.2. The plugin's
 	//    own generated commits are dropped and the queued patch is
 	//    re-applied from the queue, never picked a second time.
